@@ -56,7 +56,7 @@ export function boardData(root, section, kinds) {
   });
 }
 
-const PROFILE_FIELDS = ["provider", "mode", "thinking", "yolo_mode", "description"];
+const PROFILE_FIELDS = ["provider", "mode", "thinking", "yolo_mode", "reviewer", "description"];
 const NAME = /^[A-Za-z0-9._-]{1,40}$/;
 
 /**

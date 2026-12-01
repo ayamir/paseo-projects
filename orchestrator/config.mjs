@@ -40,8 +40,8 @@ export const validateProfileName = (n) => {
 /** A profile by name: the user's, else the built-in provider of that name. */
 export function getProfile(config, name) {
   const p = config.profiles[name];
-  if (p) return { name, provider: p.provider ?? name, mode: p.mode ?? "", thinking: p.thinking ?? "", yolo_mode: p.yolo_mode ?? "", description: p.description ?? "" };
-  if (BUILTINS.includes(name)) return { name, provider: name, mode: "", thinking: "", yolo_mode: "", description: "" };
+  if (p) return { name, provider: p.provider ?? name, mode: p.mode ?? "", thinking: p.thinking ?? "", yolo_mode: p.yolo_mode ?? "", reviewer: p.reviewer ?? "", description: p.description ?? "" };
+  if (BUILTINS.includes(name)) return { name, provider: name, mode: "", thinking: "", yolo_mode: "", reviewer: "", description: "" };
   return null;
 }
 export const kindOf = (profile) => profile.provider.split("/")[0];
@@ -52,6 +52,7 @@ export function profileSummary(p) {
   const parts = [p.provider];
   if (p.mode) parts.push(`mode ${p.mode}`);
   if (p.thinking) parts.push(`thinking ${p.thinking}`);
+  if (p.reviewer) parts.push(`reviewed by ${p.reviewer}`);
   return parts.join(" · ") + (p.description ? ` — ${p.description}` : "");
 }
 
@@ -134,6 +135,12 @@ export function resolveProfile(config, safety, settings, role, requested, slug) 
   return profile;
 }
 
+/** `--reviews URL` without `--profile`: the `reviewer` of the profile the PR's own thread ran on, if any. */
+export function reviewerFor(config, threads, url) {
+  const maker = threads.find((t) => t.pr === url && !t.reviews);
+  return (maker && config.profiles[maker.profile]?.reviewer) || undefined;
+}
+
 /** The user's profiles, then the built-ins: every kind pp knows, or only `kinds` (those installed here). */
 export const listedNames = (config, kinds = BUILTINS) => [...new Set([...Object.keys(config.profiles), ...kinds])];
 
@@ -176,6 +183,7 @@ export function profileUses(raw, name) {
   for (const r of Object.values(ROLES)) if (raw.defaults?.[r.def] === name) uses.push(`defaults.${r.def}`);
   for (const [table, s] of Object.entries(raw.safety ?? {}))
     for (const r of Object.values(ROLES)) if (s[r.list]?.includes(name)) uses.push(`safety ${table} ${r.list}`);
+  for (const [n, p] of Object.entries(raw.profiles ?? {})) if (p.reviewer === name) uses.push(`profile ${n} reviewer`);
   return uses;
 }
 

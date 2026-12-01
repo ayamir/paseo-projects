@@ -167,6 +167,20 @@ test("profiles: add, edit clears empty fields, remove refuses while named", asyn
   changeProfile(raw, "remove", "r");
   assert.deepEqual(raw.profiles, {});
   assert.throws(() => changeProfile(raw, "edit", "claude", {}), /built-ins/);
+  changeProfile(raw, "add", "rv", { provider: "codex/m" });
+  changeProfile(raw, "add", "mk", { provider: "claude/m", reviewer: "rv" });
+  assert.deepEqual(profileUses(raw, "rv"), ["profile mk reviewer"]);
+});
+
+test("reviewerFor: a review defaults to the reviewer of its PR's maker profile", async () => {
+  const { reviewerFor } = await import("../orchestrator/config.mjs");
+  const url = "https://github.com/o/r/pull/1";
+  const config = { profiles: { mk: { provider: "claude/m", reviewer: "rv" }, plain: { provider: "claude/m" } } };
+  const review = { pr: url, reviews: url, profile: "plain" }; // a review thread that shares the URL is not the maker
+  assert.equal(reviewerFor(config, [review, { pr: url, profile: "mk" }], url), "rv");
+  assert.equal(reviewerFor(config, [{ pr: url, profile: "plain" }], url), undefined);
+  assert.equal(reviewerFor(config, [{ pr: "https://github.com/o/r/pull/2", profile: "mk" }], url), undefined);
+  assert.equal(reviewerFor(config, [{ pr: url, profile: "claude" }], url), undefined); // built-in
 });
 
 test("placeClaudeSession: copies a session from another folder into the cwd's, once", async () => {

@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { REPO, client, autoArchiveAfterMerge, importSession, sh, now, readText, readJson, writeJson, writeAtomic, sha256, secondsSince, slugify, claudeDir, isDir, requirePerson } from "./lib.mjs";
-import { loadConfig, loadSafety, resolveProfile, agentConfig, kindOf, modelOf, canonical, machine as machineOf } from "./config.mjs";
+import { loadConfig, loadSafety, resolveProfile, reviewerFor, agentConfig, kindOf, modelOf, canonical, machine as machineOf } from "./config.mjs";
 import { prefix } from "./project.mjs";
 import * as inbox from "./inbox.mjs";
 import * as cleanup from "./cleanup.mjs";
@@ -727,7 +727,8 @@ async function startLocked(project, a) {
   }
   if (kind !== "tab" && !a.repo && !derive) throw new Error(`a ${kind} thread needs --repo`);
   if (!preferred && kind !== "worktree" && machine) throw new Error(`a ${kind} thread runs locally; a remote repo needs a worktree thread`);
-  const profile = resolveProfile(config, safety, settings, "thread", a.profile, project.slug);
+  const requested = a.profile || (a.reviews && reviewerFor(config, list(project), a.reviews));
+  const profile = resolveProfile(config, safety, settings, "thread", requested, project.slug);
   const h = host(machine, config), warnings = [];
   if (dirtyWorktree) warnings.push("--inherit-dirty uses a git-worktree checkout; an OVNFS checkout opens the committed baseline");
   let ns, selection;

@@ -29,8 +29,8 @@ const sameRun = (a, b) => object(a) && object(b) && identityKeys.every((key) => 
 // Reviewed unfiltered Node 26 inventory; Node can report zero skips under --test-name-pattern.
 const fullSuite = {
   "test/cleanup.test.mjs": [113, "6bde0345047a682996e17d3bdfbb6eeb308d21ec4813dda7f298bbaa7a835e03"],
-  "test/cli.test.mjs": [11, "d982f2d7e813f531a6620a338977836f2e4e8a47adc321f49aa4c8f8300f320d"],
-  "test/logic.test.mjs": [19, "571fd0496806d9900a54254f0a06e93a50529b145e8d9bfc03b8f347147022bf"],
+  "test/cli.test.mjs": [11, "2a031a4eb660b08b52830e3c70ab02fd14ae962f84d5fcf7a7ffec8cd3a51d20"],
+  "test/logic.test.mjs": [20, "da5ba3674ced3dafa07ddc18063026663f0eee3dd0b6a45b6490de27ccde5a47"],
   "test/ovnfs-tooling.test.mjs": [4, "6b389acab042826009ab017e708a250892e9215c62ed06770d56616645bda6ed"],
 };
 function completeSuite(regression, revision) {

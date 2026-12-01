@@ -63,7 +63,7 @@ const SECTIONS = [
     ["safety yolo (<slug>|--global) on|off"],
     ["profile list [--project SLUG]", "profiles; with --project, which ones it allows and its defaults"],
     ["profile resolve [NAME] [--project SLUG]", "a profile and the agent config it launches with, as JSON"],
-    ["profile add|edit <name> [--provider KIND/MODEL] [--mode M] [--thinking T] [--yolo-mode M] [--description D]", "edit: given fields only; an empty value clears one"],
+    ["profile add|edit <name> [--provider KIND/MODEL] [--mode M] [--thinking T] [--yolo-mode M] [--reviewer NAME] [--description D]", "edit: given fields only; an empty value clears one. --reviewer: the profile `thread start --reviews` uses for this profile's PRs when no --profile is given"],
     ["profile remove <name>", "refused while a default, allow-list or project names it"],
     ["profile allow (<slug>|--global) thread|coordinator [NAME...]", "no names: any profile; \"default\": inherit"],
     ["profile default thread|coordinator <name>", "what new projects start with"],

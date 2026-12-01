@@ -371,7 +371,8 @@ async function profileCommand([sub, ...rest], f, root, proj) {
   requirePerson(`profile ${sub}`);
   if (sub === "add" || sub === "edit") {
     const name = need(rest[0], `profile ${sub} <name> --provider KIND/MODEL`);
-    const fields = { provider: f.provider, mode: f.mode, thinking: f.thinking, yolo_mode: f["yolo-mode"], description: f.description };
+    const fields = { provider: f.provider, mode: f.mode, thinking: f.thinking, yolo_mode: f["yolo-mode"], reviewer: f.reviewer, description: f.description };
+    if (f.reviewer) exists(f.reviewer);
     editConfig((raw) => changeProfile(raw, sub, name, fields));
     const prof = getProfile(loadConfig(), name);
     // shortcut: the kind is checked against the built-in list only; ask the daemon's providers list if custom providers appear.

@@ -72,8 +72,8 @@ ticker 会把每个 agent 的 provider session id 记进线程记录（`session`
 
 profile 存在 `config.json`。下面这些命令只能由人在终端执行，coordinator 只能用 `pp context` 列出的名字：
 
-- `pp profile add reviewer --provider claude/claude-opus-5-5 --thinking high --description "难的评审"`：新建。`edit` 只改给出的字段，空值（`--mode ""`）清掉该字段。
-- `pp profile remove <name>`：如果 defaults、allow-list 或某个项目的 `thread_profile`/`coordinator_profile` 还在用它，就拒绝。
+- `pp profile add reviewer --provider claude/claude-opus-5-5 --thinking high --description "难的评审"`：新建。`edit` 只改给出的字段，空值（`--mode ""`）清掉该字段。`--reviewer <name>` 指定这个 profile 的线程所开 PR 的默认复审 profile：`pp thread start --reviews <PR URL>` 不带 `--profile` 时，用 PR 所属线程的 profile 的 `reviewer`；找不到线程或没设时回到 `thread_profile`。
+- `pp profile remove <name>`：如果 defaults、allow-list、别的 profile 的 `reviewer` 或某个项目的 `thread_profile`/`coordinator_profile` 还在用它，就拒绝。
 - `pp profile allow <slug>|--global thread|coordinator <名字...>`：限定可用的 profile。不给名字表示都可以，`default` 表示继承上一级。
 - `pp profile default thread|coordinator <name>`：新项目的默认值。已有项目用 `pp set <slug> thread_profile <name>` 改。
 - 内置 profile 和 HP 一样，只列出本机已安装并登录的 provider（以 Paseo daemon 的报告为准）。`migrate-herdr` 会把 HP 的 profile 和默认值原样搬过来，`config.json` 里已有的同名项不会被覆盖。

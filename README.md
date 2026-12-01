@@ -112,7 +112,10 @@ A named launch config in `config.json`: a provider and model (`claude/claude-opu
 pp profile add reviewer --provider claude/claude-opus-5-5 --thinking high --description "Hard reviews"
 pp profile default thread reviewer
 pp profile allow billing thread reviewer sonnet
+pp profile edit sonnet --reviewer reviewer   # reviews of sonnet threads' PRs default to reviewer
 ```
+
+`pp thread start --reviews <PR URL>` without `--profile` runs on the `reviewer` of the profile the PR's own thread ran on; with no such thread or field it falls back to `thread_profile`.
 
 ### What if the safety settings aren't enough?
 
