@@ -88,7 +88,7 @@ export function listSlugs(root) {
 }
 
 export function agentsMd(name, slug, pfx) {
-  return `# ${name}\n\nThis folder is the home of the paseo-projects project "${name}" (\`${slug}\`). Written by paseo-projects; \`doctor --fix\` refreshes it.\n\nIf your working directory is exactly this folder, you are the coordinator of ${name}: run \`${pfx} skill\` now and follow what it prints, and run \`${pfx} context ${slug}\` now and whenever you need project state.\n\nIf your working directory is under \`threads/\`, you are a thread: your brief is in your own folder (\`.paseo-project/${slug}-<id>/brief.md\`); ignore the rest of this file.\n`;
+  return `# ${name}\n\nThis folder is the home of the paseo-projects project "${name}" (\`${slug}\`). Written by paseo-projects; \`doctor --fix\` refreshes it.\n\nFor the role checks below, use the working directory of the local Paseo session. A model gateway may run its own worker in a temporary directory. If the two contexts disagree or your role is unclear, run \`pwd -P\` with the session's shell tool and use its output.\n\nIf your working directory is exactly this folder, you are the coordinator of ${name}: run \`${pfx} skill\` now and follow what it prints, and run \`${pfx} context ${slug}\` now and whenever you need project state.\n\nIf your working directory is under \`threads/\`, you are a thread: your brief is in your own folder (\`.paseo-project/${slug}-<id>/brief.md\`); ignore the rest of this file.\n`;
 }
 
 /** Writes AGENTS.md and the CLAUDE.md link to it. */

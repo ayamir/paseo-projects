@@ -215,7 +215,9 @@ test("migrate-herdr in place: herdr's colliding files set aside, records convert
   assert.match(run(), /convert .* in place, 1 thread record/);
   assert.deepEqual(readdirSync(join(d, ".state", "herdr")).sort(), ["AGENTS.md", "coordinator.json", "ticker.json"]);
   assert.equal(readFileSync(join(d, ".state", "herdr", "AGENTS.md"), "utf8"), "herdr agents\n");
-  assert.match(readFileSync(join(d, "AGENTS.md"), "utf8"), new RegExp(`--root ${h}`));
+  const instructions = readFileSync(join(d, "AGENTS.md"), "utf8");
+  assert.match(instructions, new RegExp(`--root ${h}`));
+  assert.match(instructions, /local Paseo session[\s\S]*`pwd -P`/);
   assert.equal(readlinkSync(join(d, "CLAUDE.md")), "AGENTS.md");
   assert.deepEqual(JSON.parse(readFileSync(join(d, ".state", "coordinator.json"), "utf8")).session, { provider: "claude", id: "s-1", from: "herdr" });
   assert.equal(JSON.parse(readFileSync(join(d, "threads", "t-0001.json"), "utf8")).cwd, "/nowhere");

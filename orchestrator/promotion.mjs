@@ -30,7 +30,7 @@ const sameRun = (a, b) => object(a) && object(b) && identityKeys.every((key) => 
 const fullSuite = {
   "test/cleanup.test.mjs": [113, "6bde0345047a682996e17d3bdfbb6eeb308d21ec4813dda7f298bbaa7a835e03"],
   "test/cli.test.mjs": [11, "2a031a4eb660b08b52830e3c70ab02fd14ae962f84d5fcf7a7ffec8cd3a51d20"],
-  "test/logic.test.mjs": [20, "da5ba3674ced3dafa07ddc18063026663f0eee3dd0b6a45b6490de27ccde5a47"],
+  "test/logic.test.mjs": [20, "5e73499f1ee117c094220fa61f7d821a1a44b11c70b13417830f9a112bae2bef"],
   "test/ovnfs-tooling.test.mjs": [4, "6b389acab042826009ab017e708a250892e9215c62ed06770d56616645bda6ed"],
 };
 function completeSuite(regression, revision) {
