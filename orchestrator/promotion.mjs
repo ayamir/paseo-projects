@@ -28,8 +28,8 @@ const identityKeys = ["revision", "candidate", "baseline", "workload"];
 const sameRun = (a, b) => object(a) && object(b) && identityKeys.every((key) => typeof a[key] === "string" && a[key] === b[key]);
 // Reviewed unfiltered Node 26 inventory; Node can report zero skips under --test-name-pattern.
 const fullSuite = {
-  "test/cleanup.test.mjs": [113, "6bde0345047a682996e17d3bdfbb6eeb308d21ec4813dda7f298bbaa7a835e03"],
-  "test/cli.test.mjs": [11, "2a031a4eb660b08b52830e3c70ab02fd14ae962f84d5fcf7a7ffec8cd3a51d20"],
+  "test/cleanup.test.mjs": [115, "5416438c05b41431f2d92b2ee628d153342cc88fc72be7fa13145ed6b15e363e"],
+  "test/cli.test.mjs": [11, "596e1e43a1e52ad766e8d314b4d4484db86f5d969bec17b0e4c8dba85c5bbdb3"],
   "test/logic.test.mjs": [20, "5e73499f1ee117c094220fa61f7d821a1a44b11c70b13417830f9a112bae2bef"],
   "test/ovnfs-tooling.test.mjs": [4, "6b389acab042826009ab017e708a250892e9215c62ed06770d56616645bda6ed"],
 };

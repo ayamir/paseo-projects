@@ -565,7 +565,8 @@ export function dispose(project, t, h, w, options) {
         fail("previous removal is unconfirmed; will not send another SSH removal without a fenced attempt result");
       }
       if (w.phase !== "ready") fail("SSH worktree is not ready for cleanup");
-      const transfer = remoteDisposal(project, t, h, w, dryRun || hold ? "inspect" : "capture");
+      const verified = { ...w, identity: gitCopy.verifiedIdentity(h, w) };
+      const transfer = remoteDisposal(project, t, h, verified, dryRun || hold ? "inspect" : "capture");
       pathKeep = transfer.pathKeep === true;
       if (pathKeep) fail("explicit path keep applies to this SSH worktree");
       const manifest = remoteManifest(w, transfer.manifest);
@@ -577,7 +578,7 @@ export function dispose(project, t, h, w, options) {
       save({ phase: "archived", blocker: "", evidence: proof });
       save({ phase: "removing", blocker: "", evidence: proof });
       phase = "unknown";
-      const result = remoteDisposal(project, t, h, w, "remove", manifest);
+      const result = remoteDisposal(project, t, h, verified, "remove", manifest);
       pathKeep = result.pathKeep === true;
       if (pathKeep || typeof result.blocked === "string") {
         phase = "retained";
@@ -594,7 +595,7 @@ export function dispose(project, t, h, w, options) {
       if (!dryRun && w.disposal.phase !== "removed") save({ phase: "removed", blocker: "", evidence: proof });
       return { gone: true, note: `worktree removal verified: ${path}` };
     }
-    gitCopy.verify(h, w);
+    const identity = gitCopy.verifiedIdentity(h, w);
     const declared = withoutHold();
     checkDependencies(project, t, w);
     checkOccupancy([path]);
@@ -603,7 +604,8 @@ export function dispose(project, t, h, w, options) {
     if (hold) return retained("");
     if (dryRun) return { gone: false, note: `worktree would be archived and removed if evidence verifies: ${path}` };
     proof = evidence(project, w, manifest, proof);
-    gitCopy.verify(h, w);
+    const rechecked = gitCopy.verifiedIdentity(h, w);
+    if (Object.keys(identity).some((key) => rechecked[key] !== identity[key])) fail("worktree identity changed during disposal");
     checkDependencies(project, t, w);
     checkOccupancy([path]);
     verifyEvidence(proof, proof.path, inspect(t, w, withoutHold()), { durable: true });

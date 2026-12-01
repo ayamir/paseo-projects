@@ -2241,6 +2241,73 @@ fs.lstatSync = (path, ...args) => {
   return f;
 }
 
+for (const remote of [false, true]) {
+  test(`managed ${remote ? "SSH" : "local"} disposal: revalidates a change to only the recorded device numbers`, async (t) => {
+    const f = remote ? await sshDisposalFixture(t) : await managedFixture(t);
+    if (!remote) {
+      const started = f.start();
+      assert.ok(started.ok, started.out);
+    }
+    const { working_copy: w } = f.show();
+    const recordPath = f.p.path("threads", `${f.id}.json`);
+    const setIdentity = (identity) => {
+      const record = JSON.parse(readFileSync(recordPath, "utf8"));
+      record.working_copy.identity = identity;
+      write(recordPath, JSON.stringify(record));
+    };
+    const remapped = { ...w.identity };
+    for (const key of ["directory", "registration"]) {
+      const [device, inode] = remapped[key].split(":");
+      remapped[key] = `${BigInt(device) + 1n}:${inode}`;
+    }
+    setIdentity(remapped);
+    const unclassified = join(w.path, "pending.txt");
+    write(unclassified, "unclassified file\n");
+    const resolved = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
+    assert.ok(resolved.ok, resolved.out);
+    assert.match(resolved.out, /unclassified (SSH )?file: pending\.txt/);
+    rmSync(unclassified);
+
+    const cleanup = () => f.pp("thread", "cleanup", "demo", f.id);
+    const retained = (pattern) => {
+      const result = cleanup();
+      assert.ok(result.ok, result.out);
+      assert.match(result.out, pattern);
+      assert.ok(existsSync(w.path) && existsSync(w.identity.git_dir), result.out);
+    };
+    for (const key of ["directory", "registration"]) {
+      const [device, inode] = remapped[key].split(":");
+      setIdentity({ ...remapped, [key]: `${device}:${BigInt(inode) + 1n}` });
+      retained(/worktree kept: .*worktree identity does not match/);
+    }
+    setIdentity({ ...remapped, directory: w.identity.directory });
+    retained(/worktree kept: .*worktree identity does not match/);
+    setIdentity(remapped);
+    const marker = join(w.identity.git_dir, "pp-working-copy");
+    const generation = readFileSync(marker);
+    rmSync(marker);
+    retained(/worktree kept: .*worktree identity does not match/);
+    assert.ok(!existsSync(marker));
+    write(marker, generation);
+
+    const backlink = join(w.identity.git_dir, "gitdir");
+    const link = readFileSync(backlink);
+    write(backlink, `${f.wt}/.git\n`);
+    retained(/worktree kept: .*worktree identity could not be verified/);
+    write(backlink, link);
+
+    const removed = cleanup();
+    assert.ok(removed.ok, removed.out);
+    assert.ok(!existsSync(w.path), removed.out);
+    assert.ok(!existsSync(w.identity.git_dir));
+    assert.ok(!git(f.repo, "worktree", "list", "--porcelain").includes(w.path), removed.out);
+    const after = f.show().working_copy;
+    assert.equal(after.phase, "removed");
+    assert.equal(after.disposal.phase, "removed");
+    assert.deepEqual(after.identity, remapped);
+  });
+}
+
 test("managed SSH disposal: independently restores preserved commits and binary data before verified removal", async (t) => {
   const f = await sshDisposalFixture(t);
   const { cwd, branch, thread_dir: td, working_copy: w } = f.show();
