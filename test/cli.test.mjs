@@ -79,14 +79,14 @@ test("promotion checks reliability and every matched comparison independently wi
   const env = { PATH: process.env.PATH, HOME: dir, PP_CONFIG: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   const git = spawnSync("git", ["rev-parse", "HEAD"], { cwd, env, encoding: "utf8" });
   assert.equal(git.status, 0, git.stderr);
-  const provenance = { revision: git.stdout.trim(), baseline: "1".repeat(40), candidate: `ovnfs/v0.8.0/${"a".repeat(64)}`, workload: "c".repeat(64) };
-  const inventory = { "test/cleanup.test.mjs": 115, "test/cli.test.mjs": 11, "test/logic.test.mjs": 20, "test/ovnfs-tooling.test.mjs": 4 };
+  const provenance = { revision: git.stdout.trim(), baseline: "1".repeat(40), candidate: `ovnfs/v0.12.0/${"a".repeat(64)}`, workload: "c".repeat(64) };
+  const inventory = { "test/cleanup.test.mjs": 121, "test/cli.test.mjs": 11, "test/logic.test.mjs": 20, "test/ovnfs-tooling.test.mjs": 4 };
   const files = Object.fromEntries(Object.entries(suiteManifest()).map(([name, sha256]) => [name, { sha256, pass: inventory[name] }]));
   const count = Object.values(inventory).reduce((sum, n) => sum + n, 0);
   const cases = Object.fromEntries(["mount", "capture-and-cache", "experiment-and-derived", "restart", "retention", "explicit-delete", "teardown"].map((key) => [key, { status: "passed" }]));
   cases["capture-and-cache"].baseline = provenance.baseline;
   const evidence = { schema: 2, provenance,
-    environment: { platform: "darwin", arch: "arm64", node: "v26.13.1", macos: "27.2.1", git: "git version 2.56.1", volume: "apfs", ovnfs: { version: "v0.8.0", go: "go1.27.3", os: "darwin", arch: "arm64", sha256: "a".repeat(64) } },
+    environment: { platform: "darwin", arch: "arm64", node: "v26.13.1", macos: "27.2.1", git: "git version 2.56.1", volume: "apfs", ovnfs: { version: "v0.12.0", go: "go1.27.3", os: "darwin", arch: "arm64", sha256: "a".repeat(64) } },
     regression: { provenance, status: "passed", files, tests: count, pass: count, fail: 0, skipped: 0, cancelled: 0, todo: 0 },
     reliability: { provenance, cases },
     measurements: { provenance, metric: benchmarkMetric, trials: Object.fromEntries([["cold", 1], ["hot", 3], ["dirty-derive", 2]].map(([scenario, n]) => {
@@ -136,7 +136,7 @@ test("promotion checks reliability and every matched comparison independently wi
     cold: { first_use_ms: 1 }, hot: { total_ms: 1 }, "dirty-derive": { retained_allocated_bytes: 1 },
   } } });
   run("failed", "failed", "invalid", 1, mutate((input) => delete input.environment.macos));
-  run("failed", "failed", "invalid", 1, mutate((input) => { input.environment.ovnfs.version = "v0.7.0"; }));
+  run("failed", "failed", "invalid", 1, mutate((input) => { input.environment.ovnfs.version = "v0.8.0"; }));
   run("missing", "passed", "configured", 1, mutate((input) => {
     const name = Object.keys(files)[0];
     Object.assign(input.regression, { tests: 1, pass: 1, files: { [name]: { sha256: files[name].sha256, pass: 1 } } });

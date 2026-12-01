@@ -122,7 +122,7 @@ test("explicit OVNFS refuses an unavailable pinned backend before allocating a t
   Object.assign(f.env, { PP_CONFIG: config, PATH: `${BASE}:${f.env.PATH}`, FAKE_OVNFS_STATE: join(f.root, "absent") });
   const r = f.pp("thread", "start", "demo", "--title", "Unavailable OVNFS", "--task", "test", "--kind", "ovnfs", "--repo", f.repo, "--profile", "fake");
   assert.equal(r.ok, false, r.out);
-  assert.match(r.out, /OVNFS v0\.8\.0/);
+  assert.match(r.out, /OVNFS v0\.12\.0/);
   assert.deepEqual(readdirSync(f.p.path("threads")), before);
 });
 
@@ -133,10 +133,12 @@ import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 const [state, mount, behavior] = process.argv.slice(2);
 const socket = join(state, "admin.sock"), checkouts = [], snapshots = [];
+const features = behavior === "no-rm-guarantees" ? [] : ["rm.sticky_snapshots", "rm.keep_commits"];
+if (behavior !== "conditional-no-feature") features.push("rm.if_id", "rm.if_touched");
 const meta = { version: 5, proto: "nfs", port: 0, mount, state };
 const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 const contents = new Map();
-let hideDerived;
+let hideDerived, delayedRemoval, wroteAfterInspection = false;
 const checkIntent = (where, value) => {
   const dir = readFileSync(join(state, "intent"), "utf8");
   const intents = readdirSync(dir).filter((n) => /^t-[0-9]+\\.json$/.test(n)).flatMap((n) => {
@@ -155,10 +157,14 @@ const server = createServer((client) => {
     while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE()) {
       const end = 4 + buf.readUInt32LE(), m = JSON.parse(buf.subarray(4, end)); buf = buf.subarray(end);
       const ok = (data) => send({ id: m.id, ok: data });
-      if (m.hello) { send({ welcome: { ...meta, ops: ["status", "ls", "new", "snap", "apply", "rm"], features: behavior === "no-rm-guarantees" ? [] : ["rm.sticky_snapshots", "rm.keep_commits"] } }); continue; }
+      if (m.hello) { send({ welcome: { ...meta, ops: ["status", "ls", "new", "snap", "apply", "rm"], features } }); continue; }
       appendFileSync(join(state, "calls"), JSON.stringify(m) + "\\n");
-      if (m.status) ok({ ...meta, socket, pid: process.pid, build_version: "v0.8.0" });
+      if (m.status) ok({ ...meta, socket, pid: process.pid, build_version: "v0.12.0" });
       else if (m.ls) {
+        if (delayedRemoval && --delayedRemoval.queries === 0) {
+          rmSync(delayedRemoval.path, { recursive: true });
+          delayedRemoval = undefined;
+        }
         const discovery = join(state, "discovery");
         const extra = existsSync(discovery) ? JSON.parse(readFileSync(discovery, "utf8")) : {};
         ok({ checkouts: [...checkouts.filter((c) => c.name !== hideDerived), ...(extra.checkouts ?? [])], snapshots: [...snapshots, ...(extra.snapshots ?? [])] });
@@ -180,10 +186,12 @@ const server = createServer((client) => {
         }
         if (input) for (const f of readdirSync(input.disk)) cpSync(join(input.disk, f), join(path, f), { recursive: true });
         git("-C", path, "config", "ovnfs.checkout", name);
+        git("-C", path, "config", "ovnfs.source", dir);
         renameSync(join(path, ".git"), gd);
         if (input) writeFileSync(join(gd, "pp-working-copy"), input.generation);
         writeFileSync(join(path, ".git"), "gitdir: " + gd + "\\n");
         const c = { name, path, source: dir, base: input?.base ?? "base-capture-" + (checkouts.length + 1), parent: snapshot, created: new Date().toISOString(), git: true };
+        Object.assign(c, { id: "instance-" + name, touched: c.created.replace("Z", "123456Z") });
         const objects = join(state, "bases", c.base, "objects");
         if (!existsSync(objects)) { mkdirSync(dirname(objects), { recursive: true }); renameSync(join(gd, "objects"), objects); }
         else rmSync(join(gd, "objects"), { recursive: true });
@@ -213,16 +221,27 @@ const server = createServer((client) => {
         ok({ source: c.source, applied: [], merged: [], conflicts: [], branch, commit });
       } else if (m.rm) {
         const i = checkouts.findIndex((c) => c.name === m.rm.checkout);
-        if (i < 0 || !m.rm.keep_commits || !m.rm.sticky_snapshots) throw new Error("unsafe rm");
+        if (i < 0 || !m.rm.keep_commits || !m.rm.sticky_snapshots || !m.rm.if_id || !m.rm.if_touched || behavior === "conditional-no-feature") throw new Error("unsafe rm");
         const c = checkouts[i];
+        if (behavior === "conditional-race" && !wroteAfterInspection) {
+          wroteAfterInspection = true;
+          writeFileSync(join(c.path, "late.txt"), "new write\\n");
+          c.touched = c.created.replace("Z", "987654Z");
+        }
+        if (m.rm.if_id !== c.id || m.rm.if_touched !== c.touched) {
+          send({ id: m.id, error: { code: "conflict", message: "checkout changed since it was inspected" } }); continue;
+        }
         const tip = git("-C", c.path, "rev-parse", "HEAD"), origin = git("-C", c.source, "rev-parse", "HEAD");
         if (behavior === "refuse-rm" || (tip !== origin && !git("-C", c.source, "for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes").split("\\n").includes(tip))) {
           send({ id: m.id, error: { code: "invalid", message: "cannot keep unique commits" } }); continue;
         }
         const [row] = checkouts.splice(i, 1);
-        if (behavior !== "partial-rm") rmSync(row.path, { recursive: true });
+        if (behavior === "conditional-delayed-path") delayedRemoval = { path: row.path, queries: 2 };
+        else if (behavior !== "partial-rm") rmSync(row.path, { recursive: true });
         rmSync(join(state, "git", row.name), { recursive: true });
-        if (behavior === "lost-rm-reply") client.destroy();
+        if (behavior === "conditional-blocked-path") writeFileSync(join(state, "block-path-probe"), row.path);
+        if (behavior === "lost-rm-reply-unmounted") writeFileSync(join(state, "unmounted"), "1");
+        if (behavior.startsWith("lost-rm-reply")) client.destroy();
         else ok({});
       } else send({ id: m.id, error: { code: "invalid", message: "unexpected op" } });
     }
@@ -244,7 +263,7 @@ async function managedOvnfsFixture(t, mode = "ambiguous-new", daemon = "before-l
   mkdirSync(state, { mode: 0o700 }); mkdirSync(mount);
   write(join(state, "intent"), f.p.path("threads"));
   const executable = (name, source) => { const p = join(bin, name); write(p, `#!${process.execPath}\n${source}`); chmodSync(p, 0o755); };
-  executable("ovnfs", `if (process.argv.slice(2).join(" ") === "--json version") console.log(JSON.stringify({ version: "v0.8.0", os: "darwin" })); else process.exit(1);`);
+  executable("ovnfs", `if (process.argv.slice(2).join(" ") === "--json version") console.log(JSON.stringify({ version: "v0.12.0", os: "darwin" })); else process.exit(1);`);
   executable("ps", `console.log("ovnfs serve --no-git-remotes");`);
   const paths = namespace === "file" ? `{ OVNFS_STATE: ${JSON.stringify(state)}, OVNFS_MOUNT: ${JSON.stringify(mount)} }` : "process.env";
   executable("lsof", `import { existsSync, readFileSync } from "node:fs"; const { OVNFS_STATE } = ${paths}; const file = OVNFS_STATE + "/occupied"; process.stdout.write("p12345\\0\\nfcwd\\0n" + (existsSync(file) ? readFileSync(file, "utf8") : "/") + "\\0\\n");`);
@@ -753,7 +772,7 @@ test("an Agent can explicitly delete one resolved managed OVNFS checkout with ve
   assert.equal(git(restored, "rev-parse", `refs/heads/saved/${tip}`), tip);
   assert.equal(git(f.repo, "show-ref"), sourceRefs);
   assert.deepEqual(f.calls().filter((m) => m.apply || m.rm).map(({ apply, rm }) => apply ?? rm), [
-    { checkout: w.identity.name, keep_commits: true, sticky_snapshots: true },
+    { checkout: w.identity.name, keep_commits: true, sticky_snapshots: true, if_id: w.identity.checkout_id, if_touched: w.identity.created.replace("Z", "123456Z") },
   ]);
 });
 
@@ -791,7 +810,136 @@ test("OVNFS explicit deletion refuses linked private Git metadata", { skip: proc
   assert.deepEqual(f.calls().filter((m) => m.apply || m.rm), []);
 });
 
-for (const [mode, reason] of [["refuse-rm", /cannot keep unique commits/], ["partial-rm", /not confirmed by registry and filesystem/], ["lost-rm-reply", / closed| EOF|empty response/i]]) {
+test("OVNFS conditional deletion binds a legacy record and retains a checkout that changed after inspection", { skip: process.platform !== "darwin" }, async (t) => {
+  const f = await managedOvnfsFixture(t, "conditional-race", "off");
+  const started = f.start();
+  assert.ok(started.ok, started.out);
+  const { working_copy: w } = f.show(f.next);
+  assert.equal(w.identity.checkout_id, `instance-${w.identity.name}`);
+  const recordPath = f.p.path("threads", `${f.next}.json`);
+  const record = JSON.parse(readFileSync(recordPath, "utf8"));
+  delete record.working_copy.identity.checkout_id;
+  write(recordPath, JSON.stringify(record));
+  const resolved = f.pp("thread", "resolve", "demo", f.next);
+  assert.ok(resolved.ok, resolved.out);
+  const del = () => f.pp("thread", "delete-checkout", "demo", f.next);
+  const requests = () => f.calls().flatMap(({ rm }) => rm ? [rm] : []);
+
+  const refused = del();
+  assert.equal(refused.ok, false, refused.out);
+  assert.match(refused.out, /retained: .*conflict: checkout changed/);
+  const after = f.show(f.next).working_copy;
+  assert.equal(after.disposal.phase, "retained");
+  assert.equal(after.identity.checkout_id, w.identity.checkout_id);
+  assert.deepEqual(requests(), [{ checkout: w.identity.name, keep_commits: true, sticky_snapshots: true,
+    if_id: w.identity.checkout_id, if_touched: w.identity.created.replace("Z", "123456Z") }]);
+  assert.equal(readFileSync(join(w.path, "late.txt"), "utf8"), "new write\n");
+  assert.match(del().out, /unclassified.*late\.txt/);
+  assert.equal(requests().length, 1);
+  rmSync(join(w.path, "late.txt"));
+
+  const deleted = del();
+  assert.ok(deleted.ok, deleted.out);
+  assert.equal(f.show(f.next).working_copy.disposal.phase, "removed");
+  assert.equal(requests().length, 2);
+  assert.equal(requests()[1].if_touched, w.identity.created.replace("Z", "987654Z"));
+});
+
+test("OVNFS conditional deletion refuses a changed checkout ID or mismatched private Git source", { skip: process.platform !== "darwin" }, async (t) => {
+  const f = await managedOvnfsFixture(t, "conditional-off", "off");
+  const started = f.start();
+  assert.ok(started.ok, started.out);
+  const resolved = f.pp("thread", "resolve", "demo", f.next);
+  assert.ok(resolved.ok, resolved.out);
+  const del = () => f.pp("thread", "delete-checkout", "demo", f.next);
+  const { working_copy: w } = f.show(f.next);
+  const recordPath = f.p.path("threads", `${f.next}.json`);
+  const original = readFileSync(recordPath, "utf8");
+  const altered = JSON.parse(original);
+  altered.working_copy.identity.checkout_id = "another-instance";
+  write(recordPath, JSON.stringify(altered));
+  assert.match(del().out, /retained: .*identity does not match registration/);
+  write(recordPath, original);
+  git(w.path, "config", "--local", "ovnfs.source", f.root);
+  assert.match(del().out, /retained: unconfirmed OVNFS private Git source/);
+  assert.ok(existsSync(w.path));
+  assert.equal(f.calls().filter((m) => m.rm).length, 0);
+});
+
+for (const mode of ["conditional-no-feature", "conditional-delayed-path"]) {
+  test(`OVNFS explicit deletion handles ${mode} without falling back or resending rm`, { skip: process.platform !== "darwin" }, async (t) => {
+    const f = await managedOvnfsFixture(t, mode, "off");
+    const started = f.start();
+    assert.ok(started.ok, started.out);
+    const resolved = f.pp("thread", "resolve", "demo", f.next);
+    assert.ok(resolved.ok, resolved.out);
+    const result = f.pp("thread", "delete-checkout", "demo", f.next);
+    const { working_copy: w } = f.show(f.next);
+    if (mode === "conditional-no-feature") {
+      assert.equal(result.ok, false, result.out);
+      assert.match(result.out, /retained: .*does not support conditional OVNFS removal/);
+      assert.equal(w.disposal.phase, "retained");
+      assert.ok(existsSync(w.path));
+      assert.equal(f.calls().filter((m) => m.rm).length, 0);
+    } else {
+      assert.ok(result.ok, result.out);
+      assert.equal(w.disposal.phase, "removed");
+      assert.ok(!existsSync(w.path));
+      assert.equal(f.calls().filter((m) => m.rm).length, 1);
+    }
+  });
+}
+
+test("OVNFS explicit deletion confirms a lost rm reply during the same command", { skip: process.platform !== "darwin" }, async (t) => {
+  const f = await managedOvnfsFixture(t, "lost-rm-reply", "off");
+  const started = f.start();
+  assert.ok(started.ok, started.out);
+  const resolved = f.pp("thread", "resolve", "demo", f.next);
+  assert.ok(resolved.ok, resolved.out);
+  const result = f.pp("thread", "delete-checkout", "demo", f.next);
+  assert.ok(result.ok, result.out);
+  const { working_copy: w } = f.show(f.next);
+  assert.equal(w.disposal.phase, "removed");
+  assert.ok(!existsSync(w.path) && !existsSync(w.identity.git_dir));
+  assert.equal(f.calls().filter((m) => m.rm).length, 1);
+});
+
+test("OVNFS explicit deletion times out a blocked path probe and releases the lifecycle lock", { skip: process.platform !== "darwin" }, async (t) => {
+  const f = await managedOvnfsFixture(t, "conditional-blocked-path", "off");
+  const started = f.start();
+  assert.ok(started.ok, started.out);
+  const resolved = f.pp("thread", "resolve", "demo", f.next);
+  assert.ok(resolved.ok, resolved.out);
+  const block = join(f.state, "block-path-probe"), entered = join(f.state, "path-probe-entered");
+  const preload = join(f.root, "block-path-probe.mjs");
+  write(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const block = ${JSON.stringify(block)};
+const lstat = fs.lstatSync;
+fs.lstatSync = (path, ...args) => {
+  if (typeof path === "string" && path.startsWith(${JSON.stringify(f.mount + "/")}) && fs.existsSync(block) && path === fs.readFileSync(block, "utf8")) {
+    fs.writeFileSync(${JSON.stringify(entered)}, "1");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12_000);
+  }
+  return lstat(path, ...args);
+};
+syncBuiltinESMExports();`);
+  const del = () => f.pp("thread", "delete-checkout", "demo", f.next);
+  f.env.NODE_OPTIONS = [f.env.NODE_OPTIONS, `--import=${preload}`].filter(Boolean).join(" ");
+  const result = del();
+  assert.ok(existsSync(entered), "the post-removal path probe did not block");
+  assert.equal(result.ok, false, result.out);
+  assert.match(result.out, /removal unconfirmed: .*read-only verification timed out/);
+  assert.equal(f.show(f.next).working_copy.disposal.phase, "unknown");
+
+  rmSync(block);
+  const retried = del();
+  assert.ok(retried.ok, retried.out);
+  assert.equal(f.show(f.next).working_copy.disposal.phase, "removed");
+  assert.equal(f.calls().filter((m) => m.rm).length, 1);
+});
+
+for (const [mode, reason] of [["refuse-rm", /cannot keep unique commits/], ["partial-rm", /not confirmed by registry and filesystem/], ["lost-rm-reply-unmounted", /closed.*confirmation failed.*mount/is]]) {
   test(`OVNFS explicit deletion reports ${mode} and never repeats an uncertain rm`, { skip: process.platform !== "darwin" }, async (t) => {
     const f = await managedOvnfsFixture(t, mode, "off");
     assert.ok(f.start().ok);
@@ -807,8 +955,7 @@ for (const [mode, reason] of [["refuse-rm", /cannot keep unique commits/], ["par
     const cleanup = f.pp("thread", "cleanup", "demo", f.next);
     assert.ok(cleanup.ok, cleanup.out);
     assert.equal(f.show(f.next).working_copy.disposal.phase, "unknown");
-    if (mode === "lost-rm-reply") {
-      write(join(f.state, "unmounted"), "1");
+    if (mode === "lost-rm-reply-unmounted") {
       const unmounted = del();
       assert.equal(unmounted.ok, false, unmounted.out);
       assert.match(unmounted.out, /mount/);

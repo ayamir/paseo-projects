@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
+import { OVNFS_VERSION } from "./ovnfs-protocol.mjs";
 
 export const benchmarkMetric = "useful-build-v2";
 export const scenarios = ["cold", "hot", "dirty-derive"];
@@ -28,8 +29,8 @@ const identityKeys = ["revision", "candidate", "baseline", "workload"];
 const sameRun = (a, b) => object(a) && object(b) && identityKeys.every((key) => typeof a[key] === "string" && a[key] === b[key]);
 // Reviewed unfiltered Node 26 inventory; Node can report zero skips under --test-name-pattern.
 const fullSuite = {
-  "test/cleanup.test.mjs": [115, "8c95ee2f4ab74ecaf42c4b1e925fc904d02e9abfd5e66c959fa48202cb7ba5a7"],
-  "test/cli.test.mjs": [11, "596e1e43a1e52ad766e8d314b4d4484db86f5d969bec17b0e4c8dba85c5bbdb3"],
+  "test/cleanup.test.mjs": [121, "c8095152243c2c403d33802c805650464a656df1b8379857f14543b6a882acea"],
+  "test/cli.test.mjs": [11, "4f55fc994629fd6d8230db7fe2817de14562f56fc66cd4c68dad09cee084b204"],
   "test/logic.test.mjs": [20, "5e73499f1ee117c094220fa61f7d821a1a44b11c70b13417830f9a112bae2bef"],
   "test/ovnfs-tooling.test.mjs": [4, "6b389acab042826009ab017e708a250892e9215c62ed06770d56616645bda6ed"],
 };
@@ -51,7 +52,7 @@ function completeSuite(regression, revision) {
       env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1" },
     });
     if (git("rev-parse", "--verify", "HEAD").trim() !== revision) return false;
-    const paths = ["orchestrator/promotion.mjs", ...Object.keys(fullSuite)];
+    const paths = ["orchestrator/promotion.mjs", "orchestrator/ovnfs-protocol.mjs", ...Object.keys(fullSuite)];
     const tree = new Set(git("ls-tree", "-z", "--full-tree", revision, "--", ...paths).split("\0"));
     return paths.every((name) => {
       const bytes = readFileSync(new URL(name, cwd));
@@ -106,8 +107,8 @@ export function promotion(evidencePath, thresholdsPath) {
   const real = environment?.platform === "darwin" && ["arm64", "x64"].includes(environment.arch) &&
     matches(environment.macos, /^\d+(?:\.\d+){1,2}$/) && matches(environment.git, /^git version \d+\.\d+\.\d+/) &&
     matches(environment.volume, /^[a-z0-9_-]+$/i) && environment.node === "v26.13.1" &&
-    host?.version === "v0.8.0" && host.os === environment.platform && host.arch === environment.arch && matches(host.go, /^go\d+\.\d+/) &&
-    matches(provenance?.candidate, /^ovnfs\/v0\.8\.0\/[a-f0-9]{64}$/) && provenance.candidate === `ovnfs/${host.version}/${host.sha256}` &&
+    host?.version === OVNFS_VERSION && host.os === environment.platform && host.arch === environment.arch && matches(host.go, /^go\d+\.\d+/) &&
+    digest(host.sha256) && provenance?.candidate === `ovnfs/${host.version}/${host.sha256}` &&
     commit(provenance.revision) && commit(provenance.baseline) && digest(provenance.workload);
   const cases = reliability?.cases;
   const reliabilityStatus = evidence.status !== "present" ? evidence.status

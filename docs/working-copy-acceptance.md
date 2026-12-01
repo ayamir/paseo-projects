@@ -2,7 +2,7 @@
 
 ## 复跑与门槛
 
-在可普通挂载、卸载本机 NFS 的 macOS 上，从干净、已提交的仓库根目录运行，将证据输出到工作树外。需要已安装的项目依赖、Node v26.13.1，以及与本机架构匹配的 OVNFS v0.8.0。无需真实 Paseo、Agent、GitHub、凭据或网络服务。
+在可普通挂载、卸载本机 NFS 的 macOS 上，从干净、已提交的仓库根目录运行，将证据输出到工作树外。需要已安装的项目依赖、Node v26.13.1，以及与本机架构匹配的 OVNFS v0.12.0。无需真实 Paseo、Agent、GitHub、凭据或网络服务。下文 v0.8.0 的历史数据仅供对照，当前门槛要求 v0.12.0 的证据。
 
 ```sh
 node scripts/check-ovnfs.mjs /absolute/path/to/ovnfs /absolute/path/to/git > /absolute/scratch/evidence.json
@@ -22,6 +22,12 @@ Schema 2 的验收、匹配测量和全量回归引用同一组 `provenance`。�
 - 两个后端串行运行。每个场景各两组，顺序为 Git → OVNFS、OVNFS → Git；每项使用新 fixture，同一基线、合成数据和离线构建（读取 96 个跟踪文件、锁定文件、主输入及合成依赖并计算摘要）。冷指源仓库没有可复用的构建缓存，不清 OS cache。热场景计入同一份缓存的准备成本，重复派工两次，再移除源缓存文件以验证冷重建。Git worktree 按 PP 缓存声明复制已验证文件，OVNFS 按原生规则复用源仓库的 ignored 文件。脏派生对两边施加同一处跟踪修改：OVNFS 快照，Git 提交；再各尝试派生两个子副本。成功构建须匹配预期摘要。
 - `useful-build-v2` 从 fixture 准备后开始。`first_use_ms` 到首个构建完成，`total_ms` 到最后一个构建完成；计入 daemon 启动、场景缓存或脏输入准备、实际 PP 派工和构建，排除额外挂载预检及构建后摘要、缓存状态验证。`inclusive_total_ms` 保留这些预检和验证时间。结案与 teardown 单列。历史结果中的 `to_capture_ready_ms` 是派工期间观察到旧式 PP 中间仓库的时间；原生派工不再产生这一项。失败样本不用于收益比较。
 - 结案后的 `retained` 统计源仓、PP、后端 backing state、未回收 Git worktree 的不重叠根路径，不累加 NFS 视图。逻辑字节为常规文件长度；分配字节按 `du -sk`，包含文件系统记账且共享 APFS extent 可重复计费；**唯一物理字节和可回收物理空间未知**。结案保留与最终 fixture 清除分开，不把 teardown 算作 PP 回收成功。合成负载、共享机器与只有两组配对意味着结果不能外推。
+
+## v0.12.0 条件删除实测（2026-12-01）
+
+在本机 macOS arm64 的独立 NFSv3 命名空间中，v0.12.0 官方二进制通过全部 **7 项可靠性用例**，包括重挂后核对 ID 和独立恢复回收前的文件与提交。另在 PP 完成最终检查、发送 `rm` 之前写入并同步一个新文件。daemon 返回 `conflict`，PP 记为 `retained`，文件和 checkout 均保留。移除测试文件后，下一次显式执行确认回收成功。
+
+此项实测覆盖可靠性与并发写入保护。默认切换仍需同一候选版本的配对测量和审批阈值。
 
 ## 历史实测（旧口径）：未放行
 

@@ -55,6 +55,7 @@ async function checkoutIdentity(f, w) {
   const { checkouts } = await f.registry();
   const row = checkouts.find((r) => r.name === w.identity.name);
   check(w.path.startsWith(`${f.mount}/`) && row?.path === w.path && row.git === true, "PP did not register an owned real mounted checkout");
+  check(row.id === w.identity.checkout_id, "PP did not record the daemon's checkout ID");
   const privateGit = await f.git(w.path, "rev-parse", "--absolute-git-dir");
   check(privateGit === w.identity.git_dir && privateGit.startsWith(`${f.state}/`), "checkout did not use verified private Git metadata");
   return row;
@@ -170,7 +171,7 @@ export async function accept(f) {
         await f.proveMount();
         check(sameRegistry(registry, await f.registry()), "daemon restart added or removed registered resources");
         const remounted = await checkoutIdentity(f, w);
-        check(["created", "source", "base", "parent"].every((key) => row[key] === remounted[key]), "remount changed the checkout registration");
+        check(["id", "created", "source", "base", "parent"].every((key) => row[key] === remounted[key]), "remount changed the checkout registration");
         const stat = await f.node("read fixture directory identity", ["-e", `
           const s = require('node:fs').lstatSync(process.argv[1], { bigint: true });
           console.log(s.dev + ':' + s.ino);

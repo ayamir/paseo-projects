@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { fork, spawnSync } from "node:child_process";
 import { dirname, isAbsolute, join } from "node:path";
 import { closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { preservationTarget, verifyCapture } from "./copy-inputs.mjs";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { isFile, sh, writeAtomic } from "./lib.mjs";
 import { lifecycleStdio } from "./lifecycle-lock.mjs";
+import { OVNFS_VERSION, removalCapabilities, validTouched } from "./ovnfs-protocol.mjs";
 
-const PIN = "v0.8.0";
 const ADMIN = fileURLToPath(new URL("./ovnfs-admin.mjs", import.meta.url));
+const REMOVAL_PROBE = fileURLToPath(new URL("./ovnfs-removal-probe.mjs", import.meta.url));
 const same = (a, b) => a && b && Object.keys(a).length === Object.keys(b).length && Object.entries(a).every(([key, val]) => b[key] === val);
 const fileId = (path) => { const s = lstatSync(path, { bigint: true }); return `${s.dev}:${s.ino}`; };
 const inode = (id) => /^-?\d+:(\d+)$/.exec(id)?.[1];
@@ -16,22 +18,25 @@ const oidPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 function sameCheckout(saved, observed) {
   // Darwin assigns a new device number on remount of the same verified NFS export.
   const savedInode = inode(saved.directory);
-  return savedInode && same({ ...saved, directory: savedInode }, { ...observed, directory: inode(observed.directory) });
+  const { checkout_id, ...identity } = observed;
+  if (saved.checkout_id !== undefined) identity.checkout_id = checkout_id;
+  return savedInode && same({ ...saved, directory: savedInode }, { ...identity, directory: inode(observed.directory) });
 }
 const nonempty = (s) => typeof s === "string" && s.length > 0;
 const stamp = (s) => nonempty(s) && Number.isFinite(Date.parse(s));
 const inside = (p, root) => p === root || p.startsWith(root + "/");
-const RM_FEATURES = ["rm.sticky_snapshots", "rm.keep_commits"];
+
+export class RemovalConflict extends Error {}
 
 function local(h) {
-  if (h.remote || process.platform !== "darwin") throw new Error(`OVNFS ${PIN} is supported only on local macOS`);
+  if (h.remote || process.platform !== "darwin") throw new Error(`OVNFS ${OVNFS_VERSION} is supported only on local macOS`);
 }
 
 function namespace(state, mount) {
   const meta = lstatSync(state);
   const sock = lstatSync(join(state, "admin.sock"));
   if (realpathSync(state) !== state || !meta.isDirectory() || meta.uid !== process.getuid() || (meta.mode & 0o022) !== 0 || !sock.isSocket() || sock.uid !== process.getuid() || (sock.mode & 0o077) !== 0 || dirname(mount) === mount || state === mount) {
-    throw new Error(`OVNFS ${PIN} requires a user-owned state directory and private admin socket separate from its mount`);
+    throw new Error(`OVNFS ${OVNFS_VERSION} requires a user-owned state directory and private admin socket separate from its mount`);
   }
   return { state, mount, directory: fileId(state) };
 }
@@ -44,7 +49,8 @@ function admin(h, ns, op, args = {}) {
   const r = spawnSync(process.execPath, [ADMIN, ns.state, ns.mount, op, JSON.stringify(args), String(ms)], {
     encoding: "utf8", timeout: ms + 1000, maxBuffer: 17 << 20, ...(writes && { stdio: lifecycleStdio() }),
   });
-  if (r.status !== 0) throw new Error(`OVNFS ${PIN} ${op}: ${r.error?.message ?? (r.stderr.trim() || "unknown admin outcome")}`);
+  if (r.status === 2 && op === "rm" && args.if_id) throw new RemovalConflict(`OVNFS rm: ${r.stderr.trim()}`);
+  if (r.status !== 0) throw new Error(`OVNFS ${op}: ${r.error?.message ?? (r.stderr.trim() || "unknown admin outcome")}`);
   if (!same(ns, namespace(ns.state, ns.mount))) throw new Error("OVNFS state directory identity changed");
   return JSON.parse(r.stdout);
 }
@@ -66,7 +72,7 @@ const namespaceFile = (root) => join(root, NAMESPACE_FILE);
 const fromEnv = (...keys) => keys.some((key) => process.env[key] !== undefined);
 const explicitDir = (key) => {
   const path = process.env[key];
-  if (!path || !isAbsolute(path)) throw new Error(`OVNFS ${PIN} requires an explicit absolute ${key} for a running local daemon`);
+  if (!path || !isAbsolute(path)) throw new Error(`OVNFS ${OVNFS_VERSION} requires an explicit absolute ${key} for a running local daemon`);
   return realpathSync(path);
 };
 const savedDir = (path) => {
@@ -119,7 +125,8 @@ export function readInventory(root) {
   const h = { remote: false };
   local(h);
   const ns = configuredNamespace(root);
-  return { namespace: ns, ...registry(h, ns) };
+  const { checkouts, snapshots } = registry(h, ns);
+  return { namespace: ns, checkouts, snapshots };
 }
 
 export function preflight(h, root) {
@@ -127,7 +134,7 @@ export function preflight(h, root) {
   const r = sh(["ovnfs", "--json", "version"], undefined, undefined, { timeout: 5000 });
   let version;
   try { if (r.ok) version = JSON.parse(r.stdout); } catch {}
-  if (version?.version !== PIN || version.os !== "darwin") throw new Error(`OVNFS ${PIN} for macOS is required; no checkout was allocated`);
+  if (version?.version !== OVNFS_VERSION || version.os !== "darwin") throw new Error(`OVNFS ${OVNFS_VERSION} for macOS is required; no checkout was allocated`);
   const ns = configuredNamespace(root);
   admin(h, ns, "status");
   mountCheck(ns);
@@ -171,7 +178,7 @@ function registry(h, ns) {
   for (const key of ["checkouts", "snapshots"]) {
     if (r[key] !== null && (!Array.isArray(r[key]) || r[key].some((row) => !row || typeof row !== "object" || Array.isArray(row)))) throw new Error(`invalid OVNFS ${key} registry`);
   }
-  return { checkouts: r.checkouts ?? [], snapshots: r.snapshots ?? [] };
+  return { checkouts: r.checkouts ?? [], snapshots: r.snapshots ?? [], features: r.features };
 }
 
 const snapshotId = (s) => typeof s === "string" && /^s[1-9][0-9]*$/.test(s);
@@ -248,14 +255,14 @@ function publishGeneration(mark, expected, previous) {
   } finally { rmSync(staged, { force: true }); }
 }
 
-function checkoutIdentity(h, w, { creating = false, ls, sourceOfSnapshot } = {}) {
+function verifiedCheckout(h, w, { creating = false, ls, sourceOfSnapshot } = {}) {
   const { namespace: ns, name, from, started_at } = w.ovnfs;
   if (name !== `pp-${w.nonce}` || w.path !== join(ns.mount, name) || !stamp(started_at)) throw new Error("OVNFS checkout intent does not match its name/path");
   ls ??= registry(h, ns);
   if (from && creating) verifySnapshot(ls.snapshots, from.snapshot);
   const found = ls.checkouts.filter((c) => c.name === name || c.path === w.path);
   const c = found[0];
-  if (found.length !== 1 || c.name !== name || c.path !== w.path || c.source !== (w.ovnfs.capture?.path ?? w.source) || !nonempty(c.base) || !stamp(c.created) || Date.parse(c.created) < Date.parse(started_at) || c.git !== true || c.jj ||
+  if (found.length !== 1 || c.name !== name || c.path !== w.path || c.source !== (w.ovnfs.capture?.path ?? w.source) || !nonempty(c.id) || !nonempty(c.base) || !stamp(c.created) || Date.parse(c.created) < Date.parse(started_at) || c.git !== true || c.jj ||
       (c.parent ?? "") !== (from?.snapshot.id ?? "") || (from && c.base !== from.base)) {
     throw new Error(`OVNFS checkout identity could not be confirmed at ${w.path}`);
   }
@@ -272,12 +279,12 @@ function checkoutIdentity(h, w, { creating = false, ls, sourceOfSnapshot } = {})
   if (directory.split(":")[0] !== fileId(ns.mount).split(":")[0]) throw new Error(`OVNFS checkout is not on its registered mount at ${w.path}`);
   const oid = creating ? git(w.path, "rev-parse", "--verify", "HEAD^{commit}") : w.identity?.initial_oid;
   if (!oidPattern.test(oid) || (creating && !from && oid !== (w.seed?.oid ?? w.baseline))) throw new Error(`OVNFS checkout does not match its baseline at ${w.path}`);
-  const identity = { name, base: c.base, created: c.created, parent: c.parent ?? "", git_dir: gd, directory, registration: fileId(gd), initial_oid: oid };
+  const identity = { name, checkout_id: c.id, base: c.base, created: c.created, parent: c.parent ?? "", git_dir: gd, directory, registration: fileId(gd), initial_oid: oid };
   const expected = `${w.nonce}\n${oid}\n`;
   const previous = readGeneration(mark);
   if (previous !== expected) {
     if (!creating) throw new Error(`OVNFS checkout generation does not match at ${w.path}`);
-    // OVNFS v0.8.0 restores the source checkout's private Git files from the snapshot.
+    // OVNFS can restore the source checkout's private Git files from the snapshot.
     const source = from && sourceOfSnapshot?.();
     const inherited = source && same(source.ovnfs.namespace, ns) && nonempty(source.identity.git_dir) && dirname(source.identity.git_dir) === dirname(gd) &&
       source.identity.git_dir !== gd && inode(source.identity.registration) && source.identity.registration !== identity.registration &&
@@ -287,12 +294,12 @@ function checkoutIdentity(h, w, { creating = false, ls, sourceOfSnapshot } = {})
     if (readGeneration(mark) !== expected) throw new Error(`OVNFS checkout generation does not match at ${w.path}`);
   }
   if (creating && git(w.path, "branch", "--show-current") !== w.branch) git(w.path, "-c", "core.hooksPath=/dev/null", "switch", "-c", w.branch);
-  return identity;
+  return { identity, row: c };
 }
 
 export function recover(h, w, sourceOfSnapshot) {
   const { namespace: ns, label, from, started_at, parents } = w.ovnfs;
-  if (!label) return checkoutIdentity(h, w, { creating: true, sourceOfSnapshot });
+  if (!label) return verifiedCheckout(h, w, { creating: true, sourceOfSnapshot }).identity;
   const s = snapshotRow(registry(h, ns).snapshots, { label, checkout: from.checkout, id: w.identity?.id });
   if (label !== `pp-${w.nonce}` || !stamp(started_at) || Date.parse(s.created) < Date.parse(started_at) || !parents?.includes(s.parent) ||
       (w.identity && !same(w.identity, { ...s, tree: w.identity.tree || "" }))) throw new Error("OVNFS snapshot does not match its original capture intent");
@@ -302,7 +309,7 @@ export function recover(h, w, sourceOfSnapshot) {
 export function verify(h, w) {
   if (w.phase !== "ready" || !w.identity) throw new Error("OVNFS resource identity is not confirmed");
   if (w.ovnfs.label) verifySnapshot(registry(h, w.ovnfs.namespace).snapshots, w.identity);
-  else if (!sameCheckout(w.identity, checkoutIdentity(h, w))) throw new Error(`OVNFS checkout identity does not match at ${w.path}`);
+  else if (!sameCheckout(w.identity, verifiedCheckout(h, w).identity)) throw new Error(`OVNFS checkout identity does not match at ${w.path}`);
   return w.path;
 }
 
@@ -329,14 +336,18 @@ function deletionInventory(h, w, root) {
 
 export function verifyDeletion(h, w, root) {
   const ls = deletionInventory(h, w, root);
-  if (!sameCheckout(w.identity, checkoutIdentity(h, w, { ls }))) throw new Error("OVNFS checkout identity does not match registration");
+  const { identity, row } = verifiedCheckout(h, w, { ls });
+  if (!sameCheckout(w.identity, identity)) throw new Error("OVNFS checkout identity does not match registration");
   const snapshot = ls.snapshots.find((s) => s.checkout === w.identity.name);
   if (snapshot) throw new Error(`OVNFS snapshot ${snapshot.id} depends on this checkout`);
   const child = ls.checkouts.find((c) => c.name !== w.identity.name && [w.path, w.identity.git_dir].some((root) => inside(c.source, root)));
   if (child) throw new Error(`OVNFS checkout ${child.name} depends on this checkout`);
   // Checked before PP records "removing", so an unsupported daemon leaves the checkout retained rather than unknown.
-  const { features } = admin(h, w.ovnfs.namespace, "status");
-  if (!RM_FEATURES.every((f) => Array.isArray(features) && features.includes(f))) throw new Error("daemon does not support non-force, snapshot-preserving OVNFS removal");
+  const capabilities = removalCapabilities(ls.features);
+  if (!capabilities.preservesCommitsAndSnapshots) throw new Error("daemon does not support non-force, snapshot-preserving OVNFS removal");
+  if (!capabilities.conditional) throw new Error("daemon does not support conditional OVNFS removal");
+  if (!validTouched(row.touched)) throw new Error("OVNFS checkout touched time could not be confirmed");
+  return { if_id: identity.checkout_id, if_touched: row.touched };
 }
 
 export function preserveCheckout(project, h, w, head) {
@@ -352,21 +363,60 @@ export function removalPreserved(project, w, head) {
   if (!preservationTarget(project, w, head).exists) throw new Error("OVNFS native preservation branch is missing");
 }
 
-export function removeCheckout(h, w) {
-  // shortcut: the pinned backend has no conditional rm; external writers must stay quiescent until OVNFS freezes the checkout.
-  return admin(h, w.ovnfs.namespace, "rm", { checkout: w.identity.name, sticky_snapshots: true, keep_commits: true });
+export function removeCheckout(h, w, conditions) {
+  return admin(h, w.ovnfs.namespace, "rm", { checkout: w.identity.name, sticky_snapshots: true, keep_commits: true, ...conditions });
 }
 
 export function checkoutGone(h, w, root) {
-  const { checkouts } = deletionInventory(h, w, root);
-  if (checkouts.some((c) => c.name === w.identity.name || c.path === w.path)) return false;
-  mountCheck(w.ovnfs.namespace);
-  const gone = [w.path, w.identity.git_dir].every((p) => {
-    try { lstatSync(p); return false; }
-    catch (e) { if (e.code === "ENOENT") return true; throw e; }
+  local(h);
+  const { path, nonce, identity } = w;
+  const { namespace, name, label } = w.ovnfs;
+  const record = { path, nonce, identity, ovnfs: { namespace, name, label } };
+  return new Promise((resolve, reject) => {
+    // A hard NFS mount can block a filesystem call past its deadline. The read-only
+    // child must not inherit the lifecycle lock, and PP must not wait for its exit.
+    const child = fork(REMOVAL_PROBE, [root, JSON.stringify(record)], { execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"] });
+    let settled = false;
+    const finish = (error, gone) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (child.connected) child.disconnect();
+      child.unref();
+      if (error) reject(error);
+      else resolve(gone);
+    };
+    const timer = setTimeout(() => {
+      finish(new Error("OVNFS removal not confirmed by registry and filesystem: read-only verification timed out"));
+      child.kill("SIGKILL");
+    }, 7000);
+    child.once("message", (reply) => {
+      if (typeof reply?.gone === "boolean") finish(null, reply.gone);
+      else finish(new Error(reply?.error || "invalid OVNFS removal verification reply"));
+    });
+    child.on("error", finish);
+    child.once("close", () => finish(new Error("OVNFS removal verification exited without a reply")));
   });
-  mountCheck(w.ovnfs.namespace); // ENOENT counts only if the mount was still live afterwards.
-  return gone;
+}
+
+// Runs in the bounded read-only subprocess.
+export async function pollCheckoutGone(w, root) {
+  const h = { remote: false };
+  const statIfPresent = (path) => {
+    try { return lstatSync(path, { bigint: true }); }
+    catch (e) { if (e.code === "ENOENT") return null; throw e; }
+  };
+  for (;;) {
+    const { checkouts } = deletionInventory(h, w, root);
+    if (checkouts.some((c) => c.name === w.identity.name || c.path === w.path)) return false;
+    if (statIfPresent(w.identity.git_dir)) return false;
+    const directory = statIfPresent(w.path);
+    mountCheck(w.ovnfs.namespace); // ENOENT counts only if the mount was still live afterwards.
+    if (!directory) return true;
+    // macOS NFS may briefly retain the removed directory in its lookup cache.
+    if (!directory.isDirectory() || String(directory.ino) !== inode(w.identity.directory)) return false;
+    await delay(250);
+  }
 }
 
 export function requireSameNamespace(a, b) {

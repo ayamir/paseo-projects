@@ -119,7 +119,9 @@ worktree 删除前要满足这些条件，任何一条不满足就保留并写�
 
 ## OVNFS checkout
 
-`--kind ovnfs` 使用本机 OVNFS v0.8.0 管理 checkout。Paseo 将其作为普通目录 workspace 打开，`pp thread restart` 复用原挂载。OVNFS 进程和挂载需要在启动、重启与清理期间可用。对于 PP 托管的 checkout，先用 `ovnfs serve --no-git-remotes` 启动对应的本机 daemon，并为 PP 指定同一命名空间的 `OVNFS_STATE` 和 `OVNFS_MOUNT`；托管命令不会自动启动 daemon。
+`--kind ovnfs` 要求本机 OVNFS CLI 和 daemon 都是 v0.12.0。Paseo 将 checkout 作为普通目录 workspace 打开，`pp thread restart` 复用原挂载。启动、重启和清理都需要 daemon 和挂载可用。先用 `ovnfs serve --no-git-remotes` 启动本机 daemon，并为 PP 指定同一命名空间的 `OVNFS_STATE` 和 `OVNFS_MOUNT`。托管命令不会自动启动 daemon。
+
+接入 v0.12.0 时，可先用单独的 state 和 mount。v0.12.0 打开旧状态会改写为格式 6，v0.8.0 只读取到格式 5。若要迁移现有命名空间，先普通停机并保留可恢复的旧状态副本。 [v0.12.0 状态格式](https://github.com/stencil-hq/ovnfs/blob/v0.12.0/checkout/persist.go#L15-L29)
 
 默认后端是 Git worktree。只让个别仓库优先用 OVNFS 时，执行 `pp set <slug> repos.policy <绝对路径>=ovnfs-preferred`；远程仓库只能是 Git worktree，`off` 让该仓库恢复跟随项目设置。`ovnfs-preferred` 的线程在预检失败或指定 `--inherit-dirty` 时用 Git worktree。显式指定 `--kind ovnfs` 不支持 `--inherit-dirty`。
 
@@ -131,7 +133,11 @@ PP 先按 `OVNFS_STATE` 和 `OVNFS_MOUNT` 找命名空间，两者都未设置�
 
 接到清理指示的 Agent 可非交互运行 `pp thread delete-checkout <slug> <id> [--resource NAME]`，每次只处理一项。省略 `--resource` 选中主 checkout；实验用其名称。命令要求线程已完成、Agent 已归档、没有有效保留，且本机命名空间、挂载和登记身份一致。它检查 checkout 和私有 Git 目录的占用、依赖、未知内容和可恢复的私有提交，并在副本外验证并保存所需成果。`--keep-worktree` 也阻止这条命令。快照不能删除，依赖关系不明确时也保留。
 
-依赖包括引用该 checkout 的快照，以及 source 位于该 checkout 或其私有 Git 目录内的其他 checkout。独立归档校验后，PP 核对 HEAD 和声明提交可从原仓库的本地分支或远程跟踪分支到达，再请求保留快照和提交的普通 `rm`。提交尚未进入原仓库时保留 checkout；需先自行推送并拉取对应引用，或显式使用 OVNFS 原生 `apply --branch`。PP 不替你修改原仓库、推送或合并。旧式 checkout 仍可按原规则将 HEAD 保存进自己已登记的 PP 私有输入仓库。其他未共享的提交也可能使 OVNFS 拒绝删除。PP 不改用强制删除。固定版本的按名 `rm` 无法锁住检查后的外部写入或替换。请让目标保持静止。只有注册表、挂载内路径和私有 Git 路径均确认目标已不存在才记为已删除；未挂载或无法查询不是已删除。失败或不确定时查看命令输出和 `pp thread show <slug> <id> --json`，不会后台重试；再次显式运行可核对此前已删除的目标，但不会重发不确定的 `rm`。PP 不删除 base、快照或底层目录；OVNFS 可回收无引用的内部存储。
+依赖包括引用该 checkout 的快照，以及 source 位于该 checkout 或其私有 Git 目录内的其他 checkout。独立归档校验后，PP 核对 HEAD 和声明提交是否可从原仓库的本地分支或远程跟踪分支到达。未进入原仓库的提交会阻止删除。可自行推送后拉取对应引用，或显式使用 OVNFS 原生 `apply --branch`。旧式 checkout 可按原规则将 HEAD 保存进自己已登记的 PP 私有输入仓库。PP 使用保留快照和提交的非强制 `rm`，也不直接删除 base 或底层目录。
+
+PP 在最终检查前读取 checkout ID 和 `touched`，用两个值约束 `rm`。缺少任一条件或 daemon 能力时保留 checkout。已有 PP 记录在核对原身份后绑定上游 ID。daemon 明确返回冲突时，checkout 记为保留，可再次显式执行完整检查。NFS 客户端尚未发送的写入和一部分私有 Git ref 变更不反映在 `touched` 中，所以仍需归档 Agent 并检查占用。 [OVNFS 的条件删除说明](https://github.com/stencil-hq/ovnfs/blob/v0.12.0/docs/checkouts.md#L254-L286)
+
+`rm` 成功或回执丢失后，PP 在同一次命令里只读复核注册表、checkout 路径和私有 Git 路径。注册表和私有 Git 已无目标时，会等待 NFS 上的旧路径消失。复核使用独立子进程，7 秒内无法确认就记为 `unknown` 并释放生命周期锁。可用 `pp thread show <slug> <id> --json` 查看原因。再次显式执行只复核结果，不重发不确定的 `rm`。
 
 OVNFS 线程仍支持 `--reviews` 和报告中的 `Reviewed-PR:`。被审 PR 合并可以触发 resolve，但不会触发 checkout 删除；线程有尚未合并的自有 PR 时，也不会因此 resolve。
 

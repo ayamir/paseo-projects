@@ -4,6 +4,7 @@ import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, rea
 import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { OVNFS_VERSION } from "../orchestrator/ovnfs-protocol.mjs";
 
 export const checkout = fileURLToPath(new URL("..", import.meta.url));
 const pp = fileURLToPath(new URL("../bin/pp.mjs", import.meta.url));
@@ -133,7 +134,7 @@ if [ "$1 $2" = "pr view" ]; then printf '%s\\n' '{"state":"MERGED"}'; else print
     if (!r.ok) return null;
     const status = JSON.parse(r.stdout);
     requireThat(status.state === state && status.mount === mount && status.socket === join(state, "admin.sock") &&
-      status.pid === daemon?.child.pid && status.build_version === "v0.8.0" && status.proto === "nfs", "daemon endpoint or PID is not owned by this fixture");
+      status.pid === daemon?.child.pid && status.build_version === OVNFS_VERSION && status.proto === "nfs", "daemon endpoint or PID is not owned by this fixture");
     return status;
   }
 
@@ -152,7 +153,7 @@ if [ "$1 $2" = "pr view" ]; then printf '%s\\n' '{"state":"MERGED"}'; else print
     const version = await backend("version");
     requireThat(version.ok, "could not read OVNFS version");
     const info = JSON.parse(version.stdout);
-    requireThat(info.version === "v0.8.0" && info.os === "darwin" && info.arch === process.arch, "expected native macOS OVNFS v0.8.0");
+    requireThat(info.version === OVNFS_VERSION && info.os === "darwin" && info.arch === process.arch, `expected native macOS OVNFS ${OVNFS_VERSION}`);
     const log = join(dir, "serve.log"), offset = existsSync(log) ? lstatSync(log).size : 0;
     const at = performance.now();
     daemon = started(binaries.ovnfs, ["serve", "--state", state, "--mount", mount, "--proto", "nfs", "--no-git-remotes"], env, log, dir);

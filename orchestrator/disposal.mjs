@@ -148,8 +148,12 @@ function checkPrivateGit(w, budget) {
   }
   walk(root);
   const keys = git(root, ["config", "--file", join(root, "config"), "--no-includes", "--name-only", "--null", "--list"], "cannot inspect OVNFS private Git config", ovnfsGitEnv, budget).split("\0").filter(Boolean);
-  if (keys.some((key) => !/^(?:core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|checkstat|trustctime|untrackedcache|fsmonitor)|extensions\.objectformat|ovnfs\.checkout)$/.test(key))) {
+  if (keys.some((key) => !/^(?:core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|checkstat|trustctime|untrackedcache|fsmonitor)|extensions\.objectformat|ovnfs\.(?:checkout|source))$/.test(key))) {
     fail("unsupported OVNFS private Git configuration");
+  }
+  if (keys.includes("ovnfs.source")) {
+    const source = git(root, ["config", "--file", join(root, "config"), "--no-includes", "--null", "--get-all", "ovnfs.source"], "cannot inspect OVNFS private Git source", ovnfsGitEnv, budget);
+    if (source !== `${w.ovnfs.capture?.path ?? w.source}\0`) fail("unconfirmed OVNFS private Git source");
   }
   return tips;
 }
@@ -384,12 +388,12 @@ function evidence(project, w, manifest, previous) {
 }
 
 function inspectOvnfs(project, t, h, w, budget) {
-  ovnfs.verifyDeletion(h, w, project.root);
+  const conditions = ovnfs.verifyDeletion(h, w, project.root);
   checkDependencies(project, t, w, budget);
   checkOccupancy([w.path, w.identity.git_dir], budget);
   const declared = declaration(project, t, w, budget);
   if (declared.keep) fail("explicit path keep applies to this checkout");
-  return inspect(t, w, declared, budget);
+  return { conditions, manifest: inspect(t, w, declared, budget) };
 }
 
 function retainOvnfs(project, t, h, w, { keepWorktree, holdBlocker, agentArchived, dryRun, scheduled, save }) {
@@ -420,25 +424,37 @@ function retainOvnfs(project, t, h, w, { keepWorktree, holdBlocker, agentArchive
 }
 
 // Called only by the explicit command under the PP lifecycle lock, never by dispose().
-export function deleteOvnfsCheckout(project, t, h, w, save) {
+export async function deleteOvnfsCheckout(project, t, h, w, save) {
   const previous = w.disposal ?? {};
   const path = evidencePath(project, w);
-  let proof = previous.evidence;
+  let proof = previous.evidence, checkoutId;
   let phase = ["removing", "unknown"].includes(previous.phase) ? "unknown" : "retained";
-  const record = (phase, blocker = "") => save({ phase, blocker, ...(proof && { evidence: proof }) });
+  const record = (phase, blocker = "") => save({ phase, blocker, ...(proof && { evidence: proof }) }, checkoutId);
   try {
     if (phase === "unknown") {
       const manifest = storedManifest(proof, path, w.nonce);
-      if (manifest.repository !== w.identity.registration || !ovnfs.checkoutGone(h, w, project.root)) fail("previous OVNFS removal is unconfirmed; will not send another rm");
+      const unconfirmed = "previous OVNFS removal is unconfirmed; will not send another rm";
+      if (manifest.repository !== w.identity.registration) fail(unconfirmed);
+      const gone = await ovnfs.checkoutGone(h, w, project.root).catch((e) => fail(`${unconfirmed}: ${e.message}`));
+      if (!gone) fail(unconfirmed);
     } else {
       const inspectNow = () => inspectOvnfs(project, t, h, w);
-      const manifest = inspectNow();
+      const first = inspectNow();
+      const { manifest } = first;
+      let conditions = first.conditions;
+      const verifyCurrent = (options) => {
+        const current = inspectNow();
+        if (current.conditions.if_id !== first.conditions.if_id) fail("OVNFS checkout ID changed during disposal");
+        verifyEvidence(proof, proof.path, current.manifest, options);
+        // Use the samples taken before inspecting the verified files, never a later ls.
+        conditions = current.conditions;
+      };
       proof = evidence(project, w, manifest, proof);
-      verifyEvidence(proof, proof.path, inspectNow(), { durable: true });
+      verifyCurrent({ durable: true });
       if (w.ovnfs.capture) {
         // Older allocations are registered against a PP-owned capture, not the user's repository.
         ovnfs.preserveCheckout(project, h, w, manifest.head);
-        verifyEvidence(proof, proof.path, inspectNow());
+        verifyCurrent();
         ovnfs.removalPreserved(project, w, manifest.head);
       } else {
         for (const commit of new Set([manifest.head, ...manifest.commits])) {
@@ -447,14 +463,25 @@ export function deleteOvnfsCheckout(project, t, h, w, save) {
           if (!refs.trim()) fail(`commit ${commit} is not on a source branch; push or apply it before deleting the OVNFS checkout`);
         }
       }
+      checkoutId = conditions.if_id;
       record("removing");
       phase = "unknown";
-      ovnfs.removeCheckout(h, w);
-      if (!ovnfs.checkoutGone(h, w, project.root)) fail("OVNFS removal not confirmed by registry and filesystem");
+      let removalError;
+      try { ovnfs.removeCheckout(h, w, conditions); }
+      catch (e) {
+        if (e instanceof ovnfs.RemovalConflict) throw e;
+        removalError = e;
+      }
+      const gone = await ovnfs.checkoutGone(h, w, project.root).catch((e) => {
+        if (removalError) fail(`${removalError.message}. Confirmation failed: ${e.message}`);
+        throw e;
+      });
+      if (!gone) throw removalError ?? new Error("OVNFS removal not confirmed by registry and filesystem");
     }
     record("removed");
     return `OVNFS checkout removed: ${w.path}`;
   } catch (e) {
+    if (e instanceof ovnfs.RemovalConflict) phase = "retained";
     record(phase, previous.phase === "unknown" && previous.blocker ? previous.blocker : e.message);
     fail(`OVNFS checkout ${phase === "unknown" ? "removal unconfirmed" : "retained"}: ${e.message}`);
   }

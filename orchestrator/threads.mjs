@@ -1287,10 +1287,14 @@ export function deleteCheckout(project, id, resource = "main") {
       if (!archivedAgent(prior.snap)) throw new Error("agent archive unconfirmed");
       archived = prior.t;
     }
-    return deleteOvnfsCheckout(project, t, h, w, (disposal) => update(project, id, (r) => {
+    return deleteOvnfsCheckout(project, t, h, w, (disposal, checkoutId) => update(project, id, (r) => {
       const current = resourcesOf(r).find((row) => row.nonce === w.nonce);
       if (r.status !== "resolved" || current?.path !== w.path || r.agent_id !== archived.agent_id || r.agent_launch?.state !== archived.agent_launch?.state || holdBlocker(project, r, current)) {
         throw new Error("thread, resource or hold changed during deletion");
+      }
+      if (checkoutId) {
+        if (current.identity.checkout_id !== undefined && current.identity.checkout_id !== checkoutId) throw new Error("OVNFS checkout ID changed during deletion");
+        current.identity.checkout_id = checkoutId;
       }
       current.disposal = disposal;
       if (disposal.phase === "removed") current.phase = "removed";

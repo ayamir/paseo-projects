@@ -88,7 +88,7 @@ pp doctor [--fix]
 Thread kinds:
 
 - `worktree` (the default with `--repo`): its own worktree and branch.
-- `ovnfs` (opt-in, local): its own branch in an [OVNFS](https://github.com/stencil-hq/ovnfs) checkout. Requires `ovnfs` v0.8.0 on `PATH`, `--repo`, and a local Paseo daemon. `--base` selects a Git revision and defaults to `HEAD`.
+- `ovnfs` (opt-in, local): its own branch in an [OVNFS](https://github.com/stencil-hq/ovnfs) checkout. Requires the v0.12.0 CLI and daemon, `--repo`, and a local Paseo daemon. `--base` selects a Git revision and defaults to `HEAD`. Explicit deletion checks the checkout ID and last-change time. See [OVNFS setup and cleanup](docs/cleanup.md#ovnfs-checkout).
 - `checkout`: the repository's main checkout, shared with you.
 - `tab` (the default without `--repo`): its own folder, `threads/<id>/`. With `--repo` it still shows under that repository's project in the Paseo sidebar. Good for research that reads the code and writes nothing.
 
