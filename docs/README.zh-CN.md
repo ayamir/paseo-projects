@@ -42,6 +42,10 @@ node bin/pp.mjs open myproj       # 启动 coordinator 和常驻 ticker
 
 ## 接续会话
 
+在 Paseo 导入 Codex 或 Claude Code 会话后，用 `paseo ls --global --json` 查它的 Paseo Agent ID。把 ID 交给 Coordinator，或运行 `pp thread attach <slug> <agent-id>`。接管已在 PP 配置的远程 daemon 的会话时加 `--machine <name>`。重复接管会返回已有的 `t-NNNN`。
+
+接管沿用原 Agent、工作区、工作目录和对话。线程会出现在 `pp context` 和看板上。第一次用 `pp thread prompt` 跟进时，PP 会附上 brief 的位置。`pp thread restart` 默认在原工作区恢复这段会话。Resolve 会拷回报告和交付物并归档 Agent，原工作区和 checkout 继续保留。
+
 ticker 会把每个 agent 的 provider session id 记进线程记录（`session`）和 `.state/coordinator.json`。agent 被归档或关掉之后：
 
 - `pp thread restart <slug> <id>`：用 Paseo 的 `importAgent` 接回原 session，再设上 profile 的 model 和 mode。`--fresh` 新开会话。worktree 已经没了时只能新开。

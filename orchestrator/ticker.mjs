@@ -120,7 +120,7 @@ export async function tick(project, started = now()) {
   for (let t of open) {
     if (!t.machine || pollPrs) t = threads.checkWorktree(project, t, at);
     if (!threads.isOpen(t) || unreachable.has(t.machine || "")) continue;
-    if ((!t.machine || pollPrs) && !t.working_copy?.blocker) {
+    if ((!t.machine || pollPrs) && !t.working_copy?.blocker && !threads.attachmentPending(t)) {
       const c = threads.copyHome(project, t);
       if (c.hash && c.hash !== t.report_hash) t = threads.update(project, t.id, (r) => { r.report_hash = c.hash; r.last_report_change = now(); });
     }
@@ -137,7 +137,8 @@ export async function tick(project, started = now()) {
     if (g.group !== t.last_group) {
       if (["waiting-on-you", "landing", "idle"].includes(g.group)) {
         const event = g.group === "landing" ? "landing" : g.group === "idle" ? "idle" : EVENT[g.note] ?? "waiting on you";
-        const how = g.note === "blocked" ? `; \`thread permissions ${project.slug} ${t.id}\` shows the request, \`thread allow|deny\` answers it`
+        const how = threads.attachmentPending(t) ? `; retry \`${threads.attachCommand(project, t)}\``
+          : g.note === "blocked" ? `; \`thread permissions ${project.slug} ${t.id}\` shows the request, \`thread allow|deny\` answers it`
           : ["agent gone", "agent error", "start failed", "start timed out"].includes(g.note) ? `; \`thread restart ${project.slug} ${t.id}\` starts a new agent` : "";
         inbox.write(project, "thread-state", t.id, event, `${t.id} "${t.title}" is now ${threads.GROUPS[g.group].label} (${g.note})${how}`);
         if (g.group === "waiting-on-you") notify(project, settings, t.id, `${t.title}: ${g.note}`, true);
@@ -177,8 +178,9 @@ async function followPrs(project, settings, state, agents, at) {
   const ownOf = (origin) => { const h = pr.hostOf(origin); if (!own.has(h)) own.set(h, pr.ownLogin(origin)); return own.get(h); };
   let ghFailed = false;
   for (let t of threads.list(project).filter(threads.isOpen)) {
+    if (threads.attachmentPending(t)) continue;
     if (t.working_copy && (t.working_copy.phase !== "ready" || t.working_copy.blocker)) continue;
-    if (t.working_copy) t = threads.refreshBranch(project, t);
+    if (t.working_copy || t.kind === "attached") t = threads.refreshBranch(project, t);
     const report = readText(threads.homeReportPath(project, t.id));
     const line = pr.prLine(report);
     if (line.note && t.pr_note_hash !== t.report_hash) {

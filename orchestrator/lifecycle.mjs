@@ -132,7 +132,8 @@ export async function doctor(root, fix) {
       if (fix) { writeAgentsMd(p); out.push("  fixed: AGENTS.md, CLAUDE.md and .claude/settings.json written"); }
     }
     for (const t of threads.list(p).filter((t) => t.status === "starting" && secondsSince(t.created) > threads.STARTING_TIMEOUT_SECS)) {
-      out.push(`${slug}: ${t.id} has been starting for over 5 minutes; \`thread restart ${slug} ${t.id}\``);
+      const retry = threads.attachmentPending(t) ? threads.attachCommand(p, t) : `thread restart ${slug} ${t.id}`;
+      out.push(`${slug}: ${t.id} has been starting for over 5 minutes; \`${retry}\``);
     }
   }
   return out;

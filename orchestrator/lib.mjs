@@ -3,7 +3,7 @@
 import { createPaseoClient } from "@getpaseo/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, cpSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -19,22 +19,30 @@ export const secondsSince = (stamp, at = Date.now()) => {
 };
 
 const LOCAL_URL = "ws://127.0.0.1:6767/ws";
+const daemonUrl = (url) => url || process.env.PASEO_URL || LOCAL_URL;
 export function makeClient(url) {
-  return createPaseoClient({ url: url || process.env.PASEO_URL || LOCAL_URL });
+  return createPaseoClient({ url: daemonUrl(url) });
 }
 
 // One connected client per daemon URL for the life of the process.
 // The SDK retries a daemon that is down forever and never rejects, so pp closes it after CONNECT_SECS.
 const CONNECT_SECS = 15;
 const clients = new Map();
+async function connectClient(c, url) {
+  const timer = setTimeout(() => c.close().catch(() => {}), CONNECT_SECS * 1000);
+  try { await c.connect(); return c; }
+  catch (e) {
+    if (e.message === "Daemon client closed") throw new Error(`no Paseo daemon answered at ${url} within ${CONNECT_SECS}s`);
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+
 export async function client(url) {
-  const key = url || process.env.PASEO_URL || LOCAL_URL;
+  const key = daemonUrl(url);
   if (!clients.has(key)) {
-    const c = makeClient(key);
-    const timer = setTimeout(() => c.close().catch(() => {}), CONNECT_SECS * 1000);
-    clients.set(key, c.connect().finally(() => clearTimeout(timer)).then(() => c, (e) => {
+    clients.set(key, connectClient(makeClient(key), key).catch((e) => {
       clients.delete(key);
-      throw e.message === "Daemon client closed" ? new Error(`no Paseo daemon answered at ${key} within ${CONNECT_SECS}s`) : e;
+      throw e;
     }));
   }
   return clients.get(key);
@@ -55,21 +63,26 @@ export async function closeClients() {
   clients.clear();
 }
 
+export async function withDaemonClient(url, run) {
+  const endpoint = daemonUrl(url);
+  const d = new DaemonClient({ url: endpoint, clientId: `pp-${randomUUID()}`, clientType: "cli" });
+  try { return await run(await connectClient(d, endpoint)); }
+  finally { await d.close().catch(() => {}); }
+}
+
 /**
  * A saved provider session (`claude`'s session id, …) as a new Paseo agent, then the profile's model, mode and title.
  * shortcut: the public client has no import, so this uses Paseo's internal daemon client; recheck on SDK upgrades.
  */
 export async function importSession(url, { provider, sessionId, cwd, workspaceId, labels, model, modeId, title }) {
   if (provider === "claude" && !url) placeClaudeSession(sessionId, cwd);
-  const d = new DaemonClient({ url: url || process.env.PASEO_URL || LOCAL_URL, clientId: `pp-import-${process.pid}-${Date.now()}`, clientType: "cli" });
-  await d.connect();
-  try {
+  return withDaemonClient(url, async (d) => {
     const agent = await d.importAgent({ provider, sessionId, cwd, workspaceId, labels });
     if (model) await d.setAgentModel(agent.id, model);
     if (modeId) await d.setAgentMode(agent.id, modeId);
     if (title) await d.updateAgent(agent.id, { name: title }).catch(() => {});
     return agent;
-  } finally { await d.close().catch(() => {}); }
+  });
 }
 
 /** Claude Code's session folder for a working directory. */

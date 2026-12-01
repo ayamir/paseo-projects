@@ -4,10 +4,10 @@
 import { mkdirSync, readdirSync, readFileSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
-import { REPO, client, autoArchiveAfterMerge, importSession, sh, now, readText, readJson, writeJson, writeAtomic, sha256, secondsSince, slugify, claudeDir, isDir, requirePerson } from "./lib.mjs";
+import { dirname, isAbsolute, join } from "node:path";
+import { REPO, client, autoArchiveAfterMerge, importSession, withDaemonClient, sh, now, readText, readJson, writeJson, writeAtomic, sha256, secondsSince, slugify, claudeDir, isDir, requirePerson } from "./lib.mjs";
 import { loadConfig, loadSafety, resolveProfile, reviewerFor, agentConfig, kindOf, modelOf, canonical, machine as machineOf } from "./config.mjs";
-import { prefix } from "./project.mjs";
+import { Project, listSlugs, prefix } from "./project.mjs";
 import * as inbox from "./inbox.mjs";
 import * as cleanup from "./cleanup.mjs";
 import { deleteOvnfsCheckout, dispose } from "./disposal.mjs";
@@ -77,7 +77,7 @@ export function update(project, id, change) {
     const t = load(project, id);
     change(t);
     t.updated = now();
-    writeJson(recordPath(project, id), t, Boolean(t.working_copy || t.working_copies?.length));
+    writeJson(recordPath(project, id), t, Boolean(t.working_copy || t.working_copies?.length || t.attachment_id));
     return t;
   });
 }
@@ -94,8 +94,8 @@ function allocate(project, task, fill) {
     };
     fill(t);
     if (existsSync(recordPath(project, t.id))) throw new Error(`thread id ${t.id} is already taken`);
-    writeAtomic(taskPath(project, t.id), task.trimEnd() + "\n");
-    writeJson(recordPath(project, t.id), t);
+    writeAtomic(taskPath(project, t.id), task.trimEnd() + "\n", Boolean(t.attachment_id));
+    writeJson(recordPath(project, t.id), t, Boolean(t.attachment_id));
     return t;
   });
 }
@@ -156,7 +156,8 @@ export function composeBrief(i) {
   b += `- Uploads, files from the user: \`${i.uploads}\`${i.remote ? " (on the home machine; not copied to yours)" : ""}\n`;
   b += `- Library, files for the user: \`${i.library}\`\n- Report: \`${i.report}\`\n\n`;
   b += i.threadMd.trimEnd() + "\n\n";
-  if (i.restart) b += "**A previous attempt at this task exists on this branch.** Read its report at the report path below first, look at what is already on the branch, and continue from there.\n\n";
+  if (i.attached) b += "Continue the work in your existing directory using the conversation and files available there. Use the report and library paths below when working with the coordinator.\n\n";
+  else if (i.restart) b += "**A previous attempt at this task exists on this branch.** Read its report at the report path below first, look at what is already on the branch, and continue from there.\n\n";
   b += `# Project instructions\n\n${i.instructions.trim()}\n\n# Project memory\n\n${i.memoryIndex.trim()}\n`;
   let used = [...i.memoryIndex].length;
   const left = [];
@@ -181,7 +182,7 @@ export function briefFor(project, t, restart) {
     projectName: project.displayName(settings), slug: project.slug, goal: settings.goal, repos: settings.repos,
     uploads: project.path("uploads"), remote: Boolean(t.machine), instructions,
     memoryIndex: readText(project.path("MEMORY.md")), memoryFiles: memoryFiles(project),
-    task: readText(taskPath(project, t.id)), restart, threadMd: readFileSync(THREAD_MD, "utf8"),
+    task: readText(taskPath(project, t.id)), restart, attached: t.kind === "attached", threadMd: readFileSync(THREAD_MD, "utf8"),
     report: `${t.thread_dir}/report.md`, library: `${t.thread_dir}/library`,
     reportCommand: t.machine ? "" : `${pfx} report --thread ${project.slug}/${t.id}`,
   });
@@ -190,8 +191,13 @@ export function briefFor(project, t, restart) {
 /** The thread directory, kept out of git, and brief.md, on the thread's machine. */
 function writeBrief(project, t, restart) {
   const h = host(t.machine);
+  if (t.kind === "attached") {
+    const paths = [dirname(t.thread_dir), t.thread_dir, `${t.thread_dir}/brief.md`, `${t.thread_dir}/library`];
+    if (!h.shell(paths.map((path) => `[ ! -L ${q(path)} ]`).join(" && ")).ok) throw new Error(`could not verify the PP files at ${t.thread_dir}`);
+  }
   h.write(`${t.thread_dir}/brief.md`, briefFor(project, t, restart));
-  h.shell(`mkdir -p ${q(`${t.thread_dir}/library`)}`);
+  const library = h.shell(`mkdir -p ${q(`${t.thread_dir}/library`)}`);
+  if (t.kind === "attached" && !library.ok) throw new Error(`could not create ${t.thread_dir}/library: ${library.out}`);
   // Adds `.paseo-project/` to info/exclude so nothing in it is ever committed.
   h.shell(`f=$(git rev-parse --git-path info/exclude 2>/dev/null) || exit 0; mkdir -p "$(dirname "$f")" && { grep -qxF '.paseo-project/' "$f" 2>/dev/null || echo '.paseo-project/' >> "$f"; }`, t.cwd);
 }
@@ -643,7 +649,7 @@ const neverDispatchedAgent = (t) => !t.agent_id && t.agent_launch?.state === "un
 const archivedAgent = (snap) => Number.isFinite(Date.parse(snap?.archivedAt));
 
 function launchLabels(project, t) {
-  return { project: project.slug, role: "thread", thread: t.id };
+  return { project: project.slug, role: "thread", thread: t.id, ...(t.attachment_id ? { pp_attachment: t.attachment_id } : {}) };
 }
 
 function beginManagedLaunch(project, t) {
@@ -817,6 +823,98 @@ async function startLocked(project, a) {
   }
 }
 
+// ------------------------------------------------------------ attach
+
+const hasLabels = (agent, labels) => Object.entries(labels).every(([key, value]) => agent.labels?.[key] === value);
+export const attachmentPending = (t) => t.kind === "attached" && ["starting", "failed"].includes(t.status);
+export const attachCommand = (project, t) => `thread attach ${project.slug} ${t.agent_id}${t.machine ? ` --machine ${t.machine}` : ""}`;
+
+function requireAttachment(project, t) {
+  if (attachmentPending(t)) throw new Error(`${t.id}'s attachment is incomplete; run \`${attachCommand(project, t)}\` again`);
+}
+
+function verifyAttachedAgent(project, t, agent) {
+  if (t.kind === "attached" && (agent.id !== t.agent_id || agent.cwd !== t.cwd || !hasLabels(agent, launchLabels(project, t)))) {
+    throw new Error(`Paseo could not confirm ${t.id}'s agent and working directory`);
+  }
+}
+
+export async function attach(project, agentId, { title, task, machine = "" } = {}) {
+  return withLifecycleLock(project, async () => {
+    if (project.status !== "active") throw new Error(`\`${project.slug}\` must be active to attach a session`);
+    if (title !== undefined && !title.trim()) throw new Error("--title may not be empty");
+    if (task !== undefined && !task.trim()) throw new Error("the task is empty");
+    const h = host(machine);
+    if (h.remote && !h.url) throw new Error(`machine \`${machine}\` has no Paseo URL in config.json`);
+    return withDaemonClient(h.url, async (d) => {
+      const snap = (await d.fetchAgent({ agentId }))?.agent;
+      if (!snap || snap.archivedAt || snap.status === "closed" || snap.internal) {
+        throw new Error(`no active Paseo agent \`${agentId}\`; \`paseo ls --global --json\` lists agent IDs`);
+      }
+      const { id, cwd, provider, persistence, labels } = snap;
+      if (!["codex", "claude"].includes(provider) || persistence?.provider !== provider || !persistence.sessionId) {
+        throw new Error(`Paseo agent ${id} needs a saved Codex or Claude Code session`);
+      }
+      let t;
+      for (const slug of listSlugs(project.root)) {
+        const owner = new Project(project.root, slug);
+        if (!machine && owner.coordinator()?.agent_id === id) throw new Error(`Paseo agent ${id} is the coordinator of ${slug}`);
+        const existing = list(owner).find((record) => record.agent_id === id && (record.machine || "") === machine);
+        if (!existing) continue;
+        if (slug !== project.slug || existing.kind !== "attached") throw new Error(`Paseo agent ${id} belongs to ${slug}/${existing.id}`);
+        t = existing;
+      }
+      const labeled = t && hasLabels(snap, launchLabels(project, t));
+      if (!labeled && (labels.thread || labels.pp_launch || labels.pp_attachment || ["thread", "coordinator"].includes(labels.role) ||
+          (labels.project && labels.project !== project.slug))) {
+        throw new Error(`Paseo agent ${id} already has project or thread ownership labels`);
+      }
+      if (t && !attachmentPending(t)) {
+        if (t.status === "resolved") throw new Error(`${t.id} is resolved; run \`thread resolve ${project.slug} ${t.id} --reopen\` to reuse it`);
+        verifyAttachedAgent(project, t, snap);
+        return { thread: t, alreadyAttached: true };
+      }
+      if (!isAbsolute(cwd) || !h.isDir(cwd)) throw new Error(`Paseo's working directory is unavailable: ${cwd}`);
+      if (t && (cwd !== t.cwd || persistence.sessionId !== t.session?.id || persistence.provider !== t.session?.provider)) {
+        throw new Error(`the working directory or provider session changed during attachment of ${t.id}`);
+      }
+      t ??= allocate(project, task ?? "Continue the work from the existing session.", (record) => {
+        const repo = h.shell("git rev-parse --show-toplevel", cwd).stdout.trim();
+        const path = threadDir(cwd, project.slug, record.id);
+        if (!h.shell(`[ ! -e ${q(path)} ] && [ ! -L ${q(path)} ]`).ok) throw new Error(`PP's thread folder already exists: ${path}`);
+        Object.assign(record, {
+          title: (title ?? snap.title ?? "").replace(/\s+/g, " ").trim() || `${provider} session`, kind: "attached", cwd,
+          repo, origin: repo ? h.shell("git remote get-url origin", cwd).stdout.trim() : "",
+          branch: repo ? h.shell("git branch --show-current", cwd).stdout.trim() : "",
+          machine, thread_dir: path, agent_id: id, workspace_id: snap.workspaceId ?? "",
+          provider: snap.model ? `${provider}/${snap.model}` : provider,
+          session: { provider, id: persistence.sessionId }, attachment_id: randomUUID(), attachment_brief_pending: true,
+        });
+      });
+      try {
+        writeBrief(project, t, false);
+        let confirmed = snap;
+        if (!labeled) {
+          await d.updateAgent(id, { labels: launchLabels(project, t) });
+          confirmed = (await d.fetchAgent({ agentId: id }))?.agent;
+        }
+        if (!confirmed || confirmed.archivedAt || confirmed.status === "closed") throw new Error("Paseo agent is no longer active");
+        verifyAttachedAgent(project, t, confirmed);
+        if (confirmed.persistence?.provider !== provider || confirmed.persistence.sessionId !== persistence.sessionId) throw new Error("the provider session changed during attachment");
+        const thread = update(project, t.id, (r) => {
+          r.status = "open";
+          r.error = "";
+          r.workspace_id = confirmed.workspaceId ?? "";
+        });
+        return { thread, alreadyAttached: false };
+      } catch (e) {
+        update(project, t.id, (r) => { r.status = "failed"; r.error = e.message; });
+        throw new Error(`${t.id} attachment incomplete: ${e.message}. Run \`${attachCommand(project, t)}\` again`);
+      }
+    });
+  });
+}
+
 // ------------------------------------------------------------ restart
 
 /**
@@ -865,16 +963,27 @@ export async function restart(project, id, requested, opts) {
 
 async function restartLocked(project, id, requested, opts = {}) {
   let t = load(project, id);
+  requireAttachment(project, t);
   if (t.status === "resolved") throw new Error(`${id} is resolved; \`thread resolve --reopen\` first`);
   if (t.status === "starting" && secondsSince(t.launch_started ?? t.created) < STARTING_TIMEOUT_SECS) throw new Error(`${id} is still starting`);
   const { settings } = project.read();
   const config = loadConfig();
   const safety = loadSafety(config, project.dir);
-  const profile = resolveProfile(config, safety, settings, "thread", requested || t.profile, project.slug);
+  const inherited = t.kind === "attached" && !requested && !t.profile && !opts.fresh;
+  const profile = inherited ? { name: "", provider: t.provider } : resolveProfile(config, safety, settings, "thread", requested || t.profile, project.slug);
   const h = host(t.machine, config);
   const c = await client(h.url);
   const managed = Boolean(t.working_copy);
-  const agents = managed ? new Map() : await agentsOf(project, new Set([t.machine]));
+  const agents = managed || t.kind === "attached" ? new Map() : await agentsOf(project, new Set([t.machine]));
+  if (t.kind === "attached" && t.agent_id) {
+    const agent = (await c.agents.ref(t.agent_id).refresh())?.agent;
+    if (agent) {
+      verifyAttachedAgent(project, t, agent);
+      if (!agent.archivedAt && agent.status !== "closed") agents.set(agent.id, agent);
+      if (agent.persistence?.sessionId) t.session = { provider: agent.persistence.provider, id: agent.persistence.sessionId };
+      if (agent.workspaceId) t.workspace_id = agent.workspaceId;
+    }
+  }
   const prior = managed && !neverDispatchedAgent(t) ? await managedAgent(project, t, c) : null;
   if (prior) t = prior.t;
   const live = liveOf(t, prior?.snap ?? agents.get(t.agent_id), null);
@@ -917,16 +1026,19 @@ async function restartAt(project, t, h, c, agents, settings, safety, profile, op
   // A session belongs to its folder: a new worktree cannot pick it up.
   if (worktree && opts.session) throw new Error(`${id}'s worktree is gone, so its session cannot be picked up; restart without --session`);
   const session = worktree ? null : sessionFor(t, prior?.snap ?? agents.get(t.agent_id), kindOf(profile), opts);
-  const cfg = agentConfig(profile, safety);
+  const inherited = t.kind === "attached" && !profile.name;
+  if (inherited && !session) throw new Error(`${id} has no saved provider session; give --session or --fresh`);
+  const cfg = inherited ? { provider: profile.provider } : agentConfig(profile, safety);
   const title = `${project.displayName(settings)} · ${id} ${t.title}`.slice(0, 120);
-  const ws = t.working_copy || t.kind === "tab" || t.kind === "ovnfs" ? await tabWorkspace(c, cwd, t.repo, t.title, h.remote) : null;
+  const ws = t.kind === "attached" && t.workspace_id && session ? c.workspaces.ref(t.workspace_id)
+    : t.working_copy || t.kind === "tab" || t.kind === "ovnfs" ? await tabWorkspace(c, cwd, t.repo, t.title, h.remote) : null;
   if (t.working_copy) verifyWorkingCopy(h, load(project, id));
   const labels = t.working_copy ? beginManagedLaunch(project, t) : launchLabels(project, t);
   let handle;
   if (session) {
     // shortcut: an imported agent has no PP_THREAD; the brief's `report` command names the thread anyway.
     try {
-      const a = await importSession(h.url, { provider: session.provider, sessionId: session.id, cwd, workspaceId: ws?.id, labels, model: modelOf(profile), modeId: cfg.modeId, title });
+      const a = await importSession(h.url, { provider: session.provider, sessionId: session.id, cwd, workspaceId: ws?.id, labels, model: inherited ? undefined : modelOf(profile), modeId: cfg.modeId, title: inherited ? undefined : title });
       handle = c.agents.ref(a.id);
     } catch (e) {
       const next = t.working_copy ? "Agent launch is unconfirmed; another launch requires exact reconciliation"
@@ -943,6 +1055,10 @@ async function restartAt(project, t, h, c, agents, settings, safety, profile, op
   if (t.working_copy) recordManagedAgent(project, id, labels.pp_launch, handle.id, ws?.id);
   await handle.refresh();
   const snap = handle.current();
+  if (t.kind === "attached") {
+    if (!snap) throw new Error(`Paseo did not confirm ${id}'s restarted agent`);
+    verifyAttachedAgent(project, { ...t, agent_id: handle.id }, snap);
+  }
   const placed = update(project, id, (r) => Object.assign(r, {
     agent_id: handle.id, workspace_id: snap?.workspaceId ?? ws?.id ?? r.workspace_id, cwd: t.working_copy || t.kind === "ovnfs" ? cwd : snap?.cwd ?? cwd,
     profile: profile.name, provider: profile.provider, session,
@@ -958,18 +1074,21 @@ async function restartAt(project, t, h, c, agents, settings, safety, profile, op
   writeBrief(project, placed, true);
   if (placed.working_copy) refreshBranch(project, placed);
   await handle.send(launchPrompt(project.slug, id));
+  if (placed.attachment_brief_pending) update(project, id, (r) => { delete r.attachment_brief_pending; });
   return placed.working_copy ? update(project, id, (r) => { r.status = "open"; r.error = ""; }) : placed;
 }
 
 // ------------------------------------------------------------ talking to a thread
 
 async function handleOf(project, t) {
+  requireAttachment(project, t);
   if (!t.agent_id) throw new Error(`${t.id} has no agent; \`thread restart\` gives it one`);
   const c = await client(host(t.machine).url);
   const handle = c.agents.ref(t.agent_id);
   await handle.refresh();
   const snap = handle.current();
   if (!snap || snap.archivedAt || snap.status === "closed") throw new Error(`${t.id}'s agent is gone; \`thread restart ${project.slug} ${t.id}\` brings it back`);
+  verifyAttachedAgent(project, t, snap);
   return { handle, snap };
 }
 
@@ -986,7 +1105,13 @@ export async function prompt(project, id, text) {
   if (snap.pendingPermissions?.length) throw new Error(`${id} is blocked on a permission request: \`thread permissions ${project.slug} ${id}\` shows it; answer it first`);
   appendFollowUp(project, id, text);
   const state = snap.status === "running" ? "working" : snap.status;
-  await handle.send(text, { activeTurnBehavior: "steer" });
+  const message = t.attachment_brief_pending
+    ? `This session is now PP thread ${project.slug}/${id}. Read .paseo-project/${project.slug}-${id}/brief.md for project context and reporting instructions, then continue in this conversation.\n\n${text}`
+    : text;
+  await handle.send(message, { activeTurnBehavior: "steer" });
+  if (t.attachment_brief_pending) update(project, id, (r) => {
+    if (r.agent_id === t.agent_id) delete r.attachment_brief_pending;
+  });
   return state;
 }
 
@@ -1007,8 +1132,9 @@ export async function next(project, id, line, add) {
 /** `thread stop`: interrupts the agent's turn (Paseo's own stop). */
 export async function stop(project, id) {
   const t = load(project, id);
+  if (t.kind === "attached") await handleOf(project, t);
   if (!t.agent_id) throw new Error(`${id} has no agent`);
-  const url = host(t.machine).url;
+  const url = host(t.machine).url || process.env.PASEO_URL;
   const r = sh(["paseo", "stop", t.agent_id, ...(url ? ["--host", url] : [])]);
   if (!r.ok) throw new Error(`paseo stop: ${r.out}`);
 }
@@ -1063,13 +1189,13 @@ export function reportProgress(project, id, percent, activity) {
 
 /** The worktree's current branch, read again: Paseo or the agent may rename it. */
 export function refreshBranch(project, t) {
-  if (!hasBranchCheckout(t) || !t.cwd) return t;
+  if ((!hasBranchCheckout(t) && !(t.kind === "attached" && t.repo)) || !t.cwd) return t;
   try {
     const h = host(t.machine);
     if (t.working_copy) verifyWorkingCopy(h, t);
     const r = h.shell("git branch --show-current", t.cwd, undefined, 5000);
     const b = r.ok ? r.stdout.trim() : "";
-    if (b && b !== t.branch) return update(project, t.id, (x) => { x.branch = b; });
+    if ((b || (r.ok && t.kind === "attached")) && b !== t.branch) return update(project, t.id, (x) => { x.branch = b; });
   } catch {}
   return t;
 }
@@ -1341,8 +1467,17 @@ async function clean(project, t, { keepWorktree = false, copyComplete = true, ar
           if (!archivedAgent(prior.snap)) throw new Error("agent archive unconfirmed; run thread cleanup explicitly");
         } else await archiveManagedAgent(prior);
       } else {
-        const { archivedAt } = await c.agents.ref(t.agent_id).archive();
-        if (!archivedAt) throw new Error("Paseo did not confirm the archive");
+        const handle = c.agents.ref(t.agent_id);
+        if (t.kind === "attached") {
+          const agent = (await handle.refresh())?.agent;
+          if (agent) {
+            verifyAttachedAgent(project, t, agent);
+            await archiveManagedAgent({ handle, snap: agent });
+          }
+        } else {
+          const { archivedAt } = await handle.archive();
+          if (!archivedAt) throw new Error("Paseo did not confirm the archive");
+        }
       }
       agentArchived = true;
       if (!readOnlyOvnfs) notes.push("agent archived");
@@ -1351,6 +1486,7 @@ async function clean(project, t, { keepWorktree = false, copyComplete = true, ar
       needsAttention = true;
     }
   }
+  if (t.kind === "attached") return { notes, needsAttention };
   // Only a tab's workspace can be archived while keeping its checkout.
   if (t.kind === "tab" && t.workspace_id && !dryRun) await archiveSpace(h.url);
   // Paseo's merge auto-archive removes a workspace's worktree whatever pp keeps, so a kept one says so (or that it is unknown).
@@ -1446,6 +1582,7 @@ export async function resolve(project, id, options) {
 
 async function resolveLocked(project, id, { keepWorktree = false, force = false, skipCopy = false, reason = "user", mergedHead = "", why, fromCoordinator = false } = {}) {
   let t = load(project, id);
+  requireAttachment(project, t);
   if (t.status === "resolved") throw new Error(`${id} is already resolved; \`thread cleanup ${project.slug} ${id}\` cleans what is left of it`);
   const resolveWithoutCheckout = unconfirmedAllocation(t.working_copy) && reason === "user" && skipCopy;
   if (t.working_copy) {
@@ -1489,6 +1626,7 @@ function finalCopy(project, t) {
     try { verifyWorkingCopy(host(t.machine), t); }
     catch (e) { return { outcome: "failed", notes: [], error: e.message }; }
   }
+  if (t.kind === "attached") return copyHome(project, t, true);
   let excludes = [];
   try { excludes = t.machine ? [] : cleanup.libraryExcludes(project, t, host(t.machine)); } catch {}
   return copyHome(project, t, true, excludes);

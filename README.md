@@ -74,6 +74,7 @@ node bin/pp.mjs open billing                  # coordinator + ticker
 pp list                                       # every project and what needs you
 pp context <slug>                             # the coordinator's digest
 pp thread start <slug> --title T --task-file brief.md [--repo PATH] [--kind worktree|ovnfs|tab|checkout] [--profile P]
+pp thread attach <slug> <agent-id>            # register an imported Codex or Claude Code session
 pp thread list <slug>                         # grouped by what needs you
 pp thread prompt <slug> <id> --text "…"       # steer a thread
 pp thread permissions|allow|deny <slug> <id>  # answer its permission requests
@@ -85,7 +86,7 @@ pp ticker start|stop|status
 pp doctor [--fix]
 ```
 
-Thread kinds:
+**Thread kinds for `pp thread start`**
 
 - `worktree` (the default with `--repo`): its own worktree and branch.
 - `ovnfs` (opt-in, local): its own branch in an [OVNFS](https://github.com/stencil-hq/ovnfs) checkout. Requires the v0.12.0 CLI and daemon, `--repo`, and a local Paseo daemon. `--base` selects a Git revision and defaults to `HEAD`. Explicit deletion checks the checkout ID and last-change time. See [OVNFS setup and cleanup](docs/cleanup.md#ovnfs-checkout).
@@ -93,6 +94,12 @@ Thread kinds:
 - `tab` (the default without `--repo`): its own folder, `threads/<id>/`. With `--repo` it still shows under that repository's project in the Paseo sidebar. Good for research that reads the code and writes nothing.
 
 For example, `pp thread start demo --title "Fix tests" --task-file brief.md --repo /path/to/repo --kind ovnfs` opens an OVNFS checkout and attaches a directory workspace to the source repo's Paseo project when it is registered. Restart reuses the checkout. The OVNFS mount must stay available to the local Paseo daemon and ticker. See the [OVNFS cleanup rules](docs/cleanup.md#ovnfs-checkout).
+
+### Continue an imported session
+
+After importing a Codex or Claude Code session into Paseo, find its Paseo Agent ID with `paseo ls --global --json`. Give that ID to the coordinator or run `pp thread attach <slug> <agent-id>`. Add `--machine <name>` for a daemon you configured in PP. Running the same command again returns the assigned thread number.
+
+PP keeps the existing Agent, workspace, working directory and conversation. The thread appears in the coordinator's context and on the board. Its first `pp thread prompt` includes the brief location. `pp thread restart` picks up the saved session in its original workspace by default. Resolution copies the report and library home and archives the Agent. The workspace and checkout remain under their original ownership.
 
 ## Get your questions answered
 

@@ -203,6 +203,13 @@ async function threadCommand([sub, slug, id], f, root, proj) {
       console.log(`started ${t.id} (${t.kind}${t.branch ? `, branch ${t.branch}` : ""}, profile ${t.profile}) agent ${t.agent_id}`);
       return;
     }
+    case "attach": {
+      const agentId = need(id, "thread attach <slug> <agent-id>");
+      const task = f.task !== undefined || f["task-file"] !== undefined ? textOf(f, "task") : undefined;
+      const { thread: t, alreadyAttached } = await threads.attach(p, agentId, { title: f.title, task, machine: f.machine });
+      console.log(f.json ? JSON.stringify(t, null, 2) : `${alreadyAttached ? "already attached" : "attached"} ${p.slug}/${t.id} to Paseo agent ${t.agent_id}`);
+      return;
+    }
     case "experiment":
     case "snapshot": {
       const w = threads.ovnfsResource(p, tid(), sub, f.name, { base: f.base, resource: f.resource });

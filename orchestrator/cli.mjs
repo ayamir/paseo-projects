@@ -34,6 +34,7 @@ const SECTIONS = [
   ]],
   ["Threads", [
     ["thread start <slug> --title T (--task T | --task-file F|- | --from-task TITLE) [--repo PATH] [--kind worktree|ovnfs|tab|checkout] [--machine M] [--profile P] [--base REF | --inherit-dirty | --from-snapshot THREAD/RESOURCE] [--reviews PR_URL]", "Git worktree only: --inherit-dirty saves local tracked edits/deletions at HEAD as a private seed commit (not the index or untracked files). Optional Git worktree cache: project working-copy-cache.json, keyed by canonical repo, with baseline OID, ignored root, inputs (tracked paths to SHA-256), and files (paths below root to SHA-256)."],
+    ["thread attach <slug> <agent-id> [--title T] [--task T | --task-file F|-] [--machine M] [--json]", "give an existing Paseo Codex or Claude Code session a PP thread number"],
     ["thread experiment <slug> <id> --name NAME [--base REF]", "create an owned OVNFS experiment distinct from the main checkout"],
     ["thread snapshot <slug> <id> --name NAME [--resource NAME]", "freeze an owned OVNFS checkout (main by default) for derivation, not archival"],
     ["thread discover <slug>", "read-only Git and OVNFS reconciliation; JSON"],
