@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join } from "node:path";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { sh } from "./lib.mjs";
+import { sameCreatedIdentity } from "./git-disposal.cjs";
 
 export const commitOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 export const preserveUnmanagedGit = "preserve the work independently and leave this Git resource unmanaged";
@@ -242,16 +243,6 @@ if [ -f "$gd/pp-working-copy" ] && [ ! -L "$gd/pp-working-copy" ]; then cat "$gd
 export function recover(h, w) {
   if (w.seed) requireCleanCheckout(h, w.path, w.seed.oid);
   return inspect(h, w, true);
-}
-
-function sameCreatedIdentity(saved, observed) {
-  if (saved.git_dir !== observed.git_dir || !validFileId(saved.directory) || !validFileId(saved.registration)) return false;
-  const [savedDirDevice, savedDirInode] = saved.directory.split(":");
-  const [savedRegDevice, savedRegInode] = saved.registration.split(":");
-  const [dirDevice, dirInode] = observed.directory.split(":");
-  const [regDevice, regInode] = observed.registration.split(":");
-  return savedDirInode === dirInode && savedRegInode === regInode &&
-    (savedDirDevice === savedRegDevice) === (dirDevice === regDevice);
 }
 
 export function verifiedIdentity(h, w) {

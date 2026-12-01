@@ -1086,7 +1086,7 @@ async function archiveWorkspace(url, id) {
 }
 
 /**
- * Archives the agent, then runs cleanup: declared discards, the worktree (never forced), and its indexes.
+ * Archives the agent and cleans up the thread's resources according to their backend.
  * A worktree workspace is archived only once the worktree is gone: Paseo's archive can delete it.
  */
 const resourcesOf = (t) => [t.working_copy, ...(Array.isArray(t.working_copies) ? t.working_copies : [])].filter(Boolean);
@@ -1399,7 +1399,7 @@ async function clean(project, t, { keepWorktree = false, copyComplete = true, ar
     if (t.workspace_id) notes.push("Paseo workspace kept: archiving it could delete the worktree");
     return { notes, needsAttention };
   }
-  if (t.workspace_id) await archiveSpace(h.url);
+  if (t.workspace_id && (agentArchived || !managed)) await archiveSpace(h.url);
   if (branchBlocker) return { notes, needsAttention };
   if (mergedHead && t.branch) {
     const tip = h.shell(`git rev-parse --verify -q ${q(`refs/heads/${t.branch}`)}`, t.repo);
@@ -1501,11 +1501,15 @@ async function cleanupLocked(project, id, { dryRun = false, scheduled = false } 
   if (t.status !== "resolved" && !dryRun) throw new Error(`${id} is not resolved; \`thread resolve\` cleans up (\`thread cleanup --dry-run\` previews)`);
   let copied;
   const notes = [];
-  // Disposal preserves current evidence independently; a background retry must not overwrite home copies.
+  // A background retry must not overwrite home copies with files left in a resolved thread.
   if (!dryRun && !scheduled && t.working_copy?.phase !== "removed") {
-    copied = finalCopy(project, t);
+    try { copied = finalCopy(project, t); }
+    catch (error) {
+      if (t.working_copy?.backend !== "git-worktree") throw error;
+      copied = { outcome: "failed", notes: [], error: error.message };
+    }
     notes.push(...copied.notes, ...(copied.error ? [`the copy home failed: ${copied.error}`] : []));
-  } else if (dryRun) notes.push("preview: assumes the final copy completes");
+  } else if (dryRun && t.working_copy?.backend !== "git-worktree") notes.push("preview: assumes the final copy completes");
   const mergedHead = t.kind === "ovnfs" && t.resolved_reason === "merged" && t.pr_summary?.state === "MERGED" ? t.pr_summary.head_oid : "";
   const cleaned = await clean(project, t, { keepWorktree: t.status === "resolved" && legacyHold(t), copyComplete: !copied || copied.outcome === "complete", archive: copied, mergedHead, dryRun, scheduled });
   return [...notes, ...cleaned.notes];
@@ -1514,6 +1518,9 @@ async function cleanupLocked(project, id, { dryRun = false, scheduled = false } 
 export function reopen(project, id) {
   return withLifecycleLock(project, () => update(project, id, (t) => {
     if (t.status !== "resolved") throw new Error(`${id} is not resolved`);
+    if (resourcesOf(t).some((w) => w.machine && w.backend === "git-worktree" && ["removing", "unknown"].includes(w.disposal?.phase))) {
+      throw new Error(`${id} has an unconfirmed SSH worktree removal; run thread cleanup to check the result first`);
+    }
     t.status = "open";
     t.resolved_reason = "";
   }));

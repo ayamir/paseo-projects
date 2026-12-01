@@ -1489,14 +1489,14 @@ test("resolve from the coordinator directory retains inbox history but only nudg
   for (const id of ids) {
     const started = f.start();
     assert.ok(started.ok, started.out);
-    if (id === ids[1]) write(join(f.board(id).cwd, "unclassified.txt"), "must be kept\n");
+    if (id === ids[1]) git(f.repo, "worktree", "lock", f.board(id).cwd);
     resolveFrom(id === ids[2] ? f.root : f.p.dir, id);
   }
   const resolved = (items) => items.filter((i) => i.event === "resolved");
   const history = resolved(inbox.unhandled(f.p));
   assert.deepEqual(history.map((i) => i.subject), ids);
   assert.equal(history[0].silent, true);
-  assert.match(history[1].summary, /unclassified.txt/);
+  assert.match(history[1].summary, /registration is missing, ambiguous or locked/);
   const pending = resolved(inbox.pendingNudges(f.p));
   assert.deepEqual(pending.map((i) => i.subject), ids.slice(1));
   assert.ok(!inbox.nudgeText(pending).includes(ids[0]));
@@ -1762,10 +1762,10 @@ test("managed worktree: an interrupted creating intent can be resolved without a
   assert.ok(!existsSync(planned.path));
 });
 
-test("managed disposal: oldest linked HEAD reflog old OID is retained then restored from the bundle", async (t) => {
+test("managed disposal: detached and reflog-only commits do not block removal", async (t) => {
   const f = await managedFixture(t);
   assert.ok(f.start().ok);
-  const { cwd, branch, thread_dir: td, working_copy: w } = f.show();
+  const { cwd, branch, working_copy: w } = f.show();
   git(cwd, "switch", "--detach", "HEAD");
   git(cwd, "commit", "--allow-empty", "-qm", "detached result");
   const commit = git(cwd, "rev-parse", "HEAD");
@@ -1775,132 +1775,60 @@ test("managed disposal: oldest linked HEAD reflog old OID is retained then resto
   assert.ok(readFileSync(reflog, "utf8").startsWith(`${commit} `));
   assert.ok(!git(cwd, "reflog", "show", "--format=%H").includes(commit));
   assert.equal(git(f.repo, "for-each-ref", "--contains", commit), "");
-  const retained = f.pp("thread", "resolve", "demo", f.id);
-  assert.ok(retained.ok, retained.out);
-  assert.ok(existsSync(cwd), retained.out);
-  assert.match(retained.out, new RegExp(`commit ${commit} not declared`));
-  write(join(td, "cleanup.json"), JSON.stringify({ commits: [commit] }));
-  const completeLog = readFileSync(reflog, "utf8");
-  write(reflog, completeLog.trimEnd());
-  const incomplete = f.pp("thread", "cleanup", "demo", f.id);
-  assert.match(incomplete.out, /Git reflog could not be verified/);
-  assert.ok(existsSync(cwd), incomplete.out);
-  write(reflog, completeLog);
-  const removed = f.pp("thread", "cleanup", "demo", f.id);
+  git(cwd, "switch", "--detach", commit);
+  const removed = f.pp("thread", "resolve", "demo", f.id);
   assert.ok(removed.ok, removed.out);
   assert.ok(!existsSync(cwd), removed.out);
-  const restored = join(f.root, "restored.git");
-  git(f.root, "clone", "--mirror", join(f.show().working_copy.disposal.evidence.path, "commits.bundle"), restored);
-  assert.equal(git(restored, "rev-parse", `refs/heads/saved/${commit}`), commit);
+  assert.ok(!existsSync(w.identity.git_dir));
+  assert.equal(git(f.repo, "rev-parse", branch), w.baseline);
+  assert.equal(f.show().working_copy.disposal.phase, "removed");
 });
 
-test("managed disposal: verifies already published evidence after interrupted record save", async (t) => {
+test("managed disposal: ticker reclaims an already resolved record with stale content blockers", async (t) => {
   const f = await managedFixture(t);
   assert.ok(f.start().ok);
   const { cwd, thread_dir: td } = f.show();
-  write(join(td, "report.md"), "independently verified\n");
-  const resume = interruptRename(f, `String(from).includes("/.verify-") && String(to).includes("/disposal-evidence/")`);
-  assert.equal(f.pp("thread", "resolve", "demo", f.id).ok, false);
-  resume();
-  const root = f.p.path("disposal-evidence");
-  const [name] = readdirSync(root);
-  const evidence = join(root, name), bundle = join(evidence, "commits.bundle");
-  const original = readFileSync(bundle);
-  assert.ok(existsSync(cwd));
-  assert.equal(f.show().working_copy.disposal?.evidence, undefined);
-  write(bundle, "not a bundle\n");
-  const bad = f.pp("thread", "cleanup", "demo", f.id);
-  assert.ok(bad.ok, bad.out);
-  assert.ok(existsSync(cwd), bad.out);
-  assert.equal(f.show().working_copy.disposal.evidence, undefined);
-  write(bundle, original);
-  const retried = f.pp("thread", "cleanup", "demo", f.id);
-  assert.ok(retried.ok, retried.out);
-  assert.ok(!existsSync(cwd), retried.out);
-  assert.equal(f.show().working_copy.disposal.evidence.path, evidence);
+  const path = f.p.path("threads", `${f.id}.json`);
+  const record = JSON.parse(readFileSync(path));
+  const evidence = { path: f.p.path("disposal-evidence", "missing") };
+  const previous = { phase: "retained", blocker: "explicit path keep applies to this worktree", path_keep: true, evidence };
+  write(join(td, "cleanup.json"), JSON.stringify({ keep: [{ path: "." }], discard: [{ path: "Runtime" }] }));
+  write(join(cwd, "package.json"), '{"dirty": true}\n');
+  write(join(cwd, "untracked"), "untracked data\n");
+  write(path, JSON.stringify({ ...record, status: "resolved", working_copy: { ...record.working_copy, disposal: previous } }));
+  assert.ok(f.start().ok);
+  const other = f.show(`t-${Number(f.id.slice(2)) + 1}`);
+  const run = await tickOnce(f, new Date().toISOString(), {});
+  assert.equal(run.code, 0, run.out);
+  const disposed = f.show().working_copy.disposal;
+  assert.equal(disposed.phase, "removed");
+  assert.equal(disposed.blocker, "");
+  assert.deepEqual(disposed.evidence, evidence);
+  assert.ok(!existsSync(cwd) && !existsSync(record.working_copy.identity.git_dir));
+  assert.equal(f.show(other.id).status, "open");
+  assert.ok(existsSync(other.cwd));
 });
 
-for (const recorded of [false, true]) test(`managed disposal: syncs repaired ${recorded ? "recorded" : "unrecorded"} proof before removal`, async (t) => {
+for (const registered of [false, true]) test(`managed disposal: reconciles an absent worktree ${registered ? "with" : "without"} a stale Git registration`, async (t) => {
   const f = await managedFixture(t);
   assert.ok(f.start().ok);
-  const { cwd, thread_dir: td } = f.show();
-  write(join(td, "report.md"), "report to preserve\n");
-  write(join(td, "library", "nested", "output.txt"), "nested output\n");
-  const hook = join(f.root, "sync-probe.mjs"), log = join(f.root, "sync-probe.log");
-  write(hook, `import fs from "node:fs";
-import cp from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
-const paths = new Map(), { openSync, closeSync, fsyncSync, appendFileSync } = fs, { spawnSync } = cp;
-const note = (...event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(event) + "\\n");
-fs.openSync = (p, ...args) => { const fd = openSync(p, ...args); paths.set(fd, String(p)); return fd; };
-fs.closeSync = (fd) => { paths.delete(fd); return closeSync(fd); };
-fs.fsyncSync = (fd) => {
-  const p = paths.get(fd);
-  if (p && p === process.env.PP_TEST_FAIL_SYNC) {
-    note("sync failed", p);
-    throw Object.assign(new Error("injected fsync failure"), { code: "EIO" });
-  }
-  fsyncSync(fd);
-  if (p) note("synced", p);
-};
-cp.spawnSync = (cmd, args, opts) => {
-  if (cmd === "git" && args.includes("worktree") && args.includes("remove")) {
-    note("remove");
-    if (process.env.PP_TEST_REFUSE_REMOVE) return { status: 42 };
-  }
-  return spawnSync(cmd, args, opts);
-};
-syncBuiltinESMExports();`);
-  const probe = `--import=${pathToFileURL(hook)}`;
-  const resolveThread = () => f.pp("thread", "resolve", "demo", f.id);
-  const cleanupThread = () => f.pp("thread", "cleanup", "demo", f.id);
-  if (recorded) {
-    f.env.NODE_OPTIONS = probe;
-    f.env.PP_TEST_REFUSE_REMOVE = "1";
-    const first = resolveThread();
-    assert.match(first.out, /backend worktree removal failed/);
-    delete f.env.PP_TEST_REFUSE_REMOVE;
-  } else {
-    const resume = interruptRename(f, `String(from).includes("/.verify-") && String(to).includes("/disposal-evidence/")`);
-    assert.equal(resolveThread().ok, false);
-    resume();
-  }
-  const root = f.p.path("disposal-evidence");
-  const [generation] = readdirSync(root);
-  const path = join(root, generation), bundle = join(path, "commits.bundle");
-  assert.equal(f.show().working_copy.disposal?.evidence?.path, recorded ? path : undefined);
-  const original = readFileSync(bundle);
-  // Make the corrupt bytes durable, then repair them without an explicit flush.
-  writeFileSync(bundle, "not a bundle\n", { flush: true });
-  writeFileSync(bundle, original);
-  const manifest = JSON.parse(readFileSync(join(path, "manifest.json"), "utf8"));
-  const artifacts = Object.keys(manifest.files).map((rel) => join(path, "files", rel));
-  assert.ok(artifacts.some((p) => p.endsWith("/nested/output.txt")));
-  const expected = new Set([bundle, join(path, "manifest.json"), join(path, "excludes"), ...artifacts, root, dirname(root)]);
-  for (const file of artifacts) for (let p = dirname(file); p.startsWith(path + "/"); p = dirname(p)) expected.add(p);
-  expected.add(path);
-  const events = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
-  f.env.NODE_OPTIONS = probe;
-  for (const failed of [bundle, dirname(artifacts.find((p) => p.endsWith("/nested/output.txt")))]) {
-    writeFileSync(log, "");
-    f.env.PP_TEST_FAIL_SYNC = failed;
-    const blocked = cleanupThread();
-    assert.ok(blocked.ok, blocked.out);
-    assert.match(blocked.out, /injected fsync failure/);
-    assert.ok(existsSync(cwd), blocked.out);
-    const trace = events();
-    assert.ok(trace.some(([event, p]) => event === "sync failed" && p === failed));
-    assert.ok(!trace.some(([event]) => event === "remove"));
-  }
-  delete f.env.PP_TEST_FAIL_SYNC;
-  writeFileSync(log, "");
-  const retried = cleanupThread();
-  assert.ok(retried.ok && !existsSync(cwd), retried.out);
-  const trace = events(), removal = trace.findIndex(([event]) => event === "remove");
-  assert.ok(removal >= 0);
-  const durable = new Set(trace.slice(0, removal).filter(([event]) => event === "synced").map(([, p]) => p));
-  for (const p of expected) assert.ok(durable.has(p), `not synced before removal: ${p}`);
-  assert.equal(f.show().working_copy.disposal.evidence.path, path);
+  const { cwd, working_copy: w } = f.show();
+  const path = f.p.path("threads", `${f.id}.json`);
+  const record = JSON.parse(readFileSync(path));
+  write(path, JSON.stringify({ ...record, status: "resolved", working_copy: { ...w, disposal: { phase: "unknown" } } }));
+  if (registered) rmSync(cwd, { recursive: true });
+  else git(f.repo, "worktree", "remove", "--force", cwd);
+  const preview = f.pp("thread", "cleanup", "demo", f.id, "--dry-run");
+  assert.ok(preview.ok, preview.out);
+  assert.match(preview.out, registered ? /would be removed/ : /removal verified/);
+  assert.equal(f.show().working_copy.disposal.phase, "unknown");
+  assert.equal(existsSync(w.identity.git_dir), registered);
+  const cleanup = f.pp("thread", "cleanup", "demo", f.id);
+  assert.ok(cleanup.ok, cleanup.out);
+  assert.equal(f.show().working_copy.disposal.phase, "removed");
+  assert.ok(!existsSync(w.identity.git_dir));
+  assert.ok(!git(f.repo, "worktree", "list", "--porcelain").includes(cwd));
+  assert.ok(existsSync(f.wt));
 });
 
 test("managed disposal: reconciles a precisely labeled Agent after lost launch acknowledgement", async (t) => {
@@ -1916,7 +1844,7 @@ test("managed disposal: reconciles a precisely labeled Agent after lost launch a
   assert.equal(f.show().working_copy.disposal.phase, "removed");
 });
 
-test("managed disposal: an empty Agent lookup does not prove launch never happened", async (t) => {
+test("managed disposal: a resolved worktree can be removed when Agent archive is unconfirmed", async (t) => {
   const f = await managedFixture(t, "create-retry");
   assert.equal(f.start().ok, false);
   const { cwd } = f.show();
@@ -1924,127 +1852,87 @@ test("managed disposal: an empty Agent lookup does not prove launch never happen
   assert.equal(retry.ok, false, retry.out);
   const r = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
   assert.ok(r.ok, r.out);
-  assert.match(r.out, /agent archive unconfirmed/);
-  assert.ok(existsSync(cwd));
+  assert.match(r.out, /agent not archived: Agent launch unconfirmed/);
+  assert.equal(f.show().working_copy.disposal.phase, "removed");
+  assert.ok(!existsSync(cwd));
 });
 
-test("managed disposal: private commits need an explicit declaration, then restore with report and product after removal", async (t) => {
+test("managed disposal: retains the thread branch and copies reports and library at resolve", async (t) => {
   const f = await managedFixture(t);
   const started = f.start();
   assert.ok(started.ok, started.out);
-  const { cwd, thread_dir: td } = f.show();
+  const { cwd, branch, thread_dir: td } = f.show();
   write(join(cwd, "package.json"), '{"deliverable":true}\n');
   git(cwd, "commit", "-qam", "private result");
   const commit = git(cwd, "rev-parse", "HEAD");
   write(join(td, "report.md"), "final preserved report\n");
   write(join(td, "library", "result.txt"), "preserved artifact\n");
-  const retained = f.pp("thread", "resolve", "demo", f.id, "--force");
-  assert.ok(retained.ok, retained.out);
-  assert.equal(f.show().status, "resolved");
-  assert.ok(existsSync(cwd));
-  assert.match(retained.out, /commit .*not declared/);
-  assert.equal(f.board().working_copy.disposal.phase, "retained");
-
-  write(join(td, "cleanup.json"), JSON.stringify({ commits: [commit] }));
-  const removed = f.pp("thread", "cleanup", "demo", f.id);
+  const removed = f.pp("thread", "resolve", "demo", f.id);
   assert.ok(removed.ok, removed.out);
+  assert.equal(f.show().status, "resolved");
   assert.ok(!existsSync(cwd), removed.out);
   assert.ok(!git(f.repo, "worktree", "list", "--porcelain").includes(cwd));
   const w = f.show().working_copy;
   assert.deepEqual(f.board().working_copy, w);
   assert.equal(w.phase, "removed");
-  const evidence = w.disposal.evidence;
-  assert.ok(evidence.path.startsWith(f.p.dir + "/"));
-  assert.ok(!evidence.path.startsWith(cwd + "/"));
-  const restored = join(f.root, "restored.git");
-  git(f.root, "clone", "--mirror", join(evidence.path, "commits.bundle"), restored);
-  assert.equal(git(restored, "show", `${commit}:package.json`), '{"deliverable":true}');
-  assert.equal(readFileSync(join(evidence.path, "files", relative(cwd, td), "report.md"), "utf8"), "final preserved report\n");
-  assert.equal(readFileSync(join(evidence.path, "files", relative(cwd, td), "library", "result.txt"), "utf8"), "preserved artifact\n");
+  assert.equal(git(f.repo, "rev-parse", branch), commit);
+  assert.equal(readFileSync(f.p.path("threads", `${f.id}.md`), "utf8"), "final preserved report\n");
+  assert.equal(readFileSync(f.p.path("library", f.id, "result.txt"), "utf8"), "preserved artifact\n");
+  assert.equal(w.disposal.evidence, undefined);
 });
 
-test("managed disposal: force and skip-copy do not classify ignored files, tracked edits or abandoned commits", async (t) => {
+test("managed disposal: dirty files, gitlinks and initialized submodules do not block removal", async (t) => {
   const f = await managedFixture(t);
   const started = f.start();
   assert.ok(started.ok, started.out);
-  const { cwd, branch, repo, thread_dir: td } = f.show();
-  const retained = (pattern, ...cmd) => {
-    const result = f.pp("thread", ...cmd, "demo", f.id, ...(cmd[0] === "resolve" ? ["--force", "--skip-copy"] : []));
-    assert.ok(result.ok, result.out);
-    assert.ok(existsSync(cwd));
-    assert.match(f.board().working_copy.disposal.blocker, pattern);
-  };
-  write(join(cwd, "node_modules", ".package-lock.json"), "{}\n");
-  write(join(cwd, "node_modules", "private"), "not a cache\n");
-  write(join(cwd, "out", "result.bin"), "\0classified product\n");
-  write(join(cwd, "TEMP"), "not inherently disposable\n");
-  retained(/unclassified file: TEMP/, "resolve");
-  write(join(td, "cleanup.json"), JSON.stringify({ discard: [{ path: join(cwd, "TEMP") }] }));
-  retained(/unclassified file: node_modules/, "cleanup");
-  const discard = ["TEMP", "node_modules"].map((name) => ({ path: join(cwd, name) }));
-  const save = [{ path: join(cwd, "out", "result.bin") }];
-  write(join(td, "cleanup.json"), JSON.stringify({ discard, save }));
+  const { cwd, working_copy: w, thread_dir: td } = f.show();
+  const submodule = join(f.root, "submodule");
+  mkdirSync(submodule);
+  git(submodule, "init", "-q");
+  write(join(submodule, "tracked"), "original\n");
+  git(submodule, "add", "tracked");
+  git(submodule, "commit", "-qm", "initial");
+  git(cwd, "submodule", "add", "--", submodule, "populated");
+  git(cwd, "update-index", "--add", "--cacheinfo", `160000,${git(submodule, "rev-parse", "HEAD")},uninitialized`);
+  write(join(cwd, "populated", "tracked"), "dirty submodule\n");
   write(join(cwd, "package.json"), "modified\n");
-  retained(/unclassified Git modifications/, "cleanup");
-  git(cwd, "commit", "-qam", "abandoned experiment");
-  const abandoned = git(cwd, "rev-parse", "HEAD");
-  git(cwd, "reset", "--hard", "HEAD^");
-  retained(/commit .*not declared/, "cleanup");
-  write(join(td, "cleanup.json"), JSON.stringify({ discard, save, commits: [abandoned] }));
-  const baseline = git(cwd, "rev-parse", "HEAD");
-  const branchOnly = git(repo, "commit-tree", `${baseline}^{tree}`, "-p", baseline, "-m", "branch-only experiment");
-  git(repo, "update-ref", `refs/heads/${branch}`, branchOnly);
-  git(repo, "update-ref", `refs/heads/${branch}`, baseline);
-  retained(new RegExp(`commit ${branchOnly} not declared`), "cleanup");
-  write(join(td, "cleanup.json"), JSON.stringify({ discard, save, commits: [abandoned, branchOnly] }));
-  const removed = f.pp("thread", "cleanup", "demo", f.id);
+  write(join(cwd, "node_modules", "private"), "ignored\n");
+  write(join(cwd, "scratch"), "untracked\n");
+  write(join(td, "cleanup.json"), "!malformed");
+  assert.ok(existsSync(join(w.identity.git_dir, "modules")));
+  const removed = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
   assert.ok(removed.ok, removed.out);
   assert.ok(!existsSync(cwd), removed.out);
-  const archive = f.board().working_copy.disposal.evidence.path;
-  assert.equal(readFileSync(join(archive, "files", "out", "result.bin"), "utf8"), "\0classified product\n");
-  const restored = join(f.root, "restored.git");
-  git(f.root, "clone", "--mirror", join(archive, "commits.bundle"), restored);
-  assert.equal(git(restored, "show", `${abandoned}:package.json`), "modified");
-  assert.equal(git(restored, "log", "-1", "--format=%s", `refs/heads/saved/${branchOnly}`), "branch-only experiment");
+  assert.ok(!existsSync(w.identity.git_dir));
+  assert.equal(readFileSync(join(submodule, "tracked"), "utf8"), "original\n");
+  assert.equal(readFileSync(join(f.repo, "package.json"), "utf8"), "{}\n");
 });
 
-test("managed disposal: recorded path keeps and --keep-worktree survive cleanup and sweep", async (t) => {
+test("managed disposal: a PP --keep-worktree hold survives cleanup and sweep", async (t) => {
   const f = await managedFixture(t);
   assert.ok(f.start().ok);
-  const { cwd, thread_dir: td } = f.show();
-  const declaration = join(td, "cleanup.json");
-  const savedDeclaration = f.p.path("threads", `${f.id}.cleanup.json`);
-  write(savedDeclaration, JSON.stringify({ declaration: { keep: [{ path: ".", why: "audit" }] } }));
-  const resolve = f.pp("thread", "resolve", "demo", f.id, "--force");
-  assert.ok(resolve.ok, resolve.out);
-  assert.match(f.board().working_copy.disposal.blocker, /explicit path keep/);
-  rmSync(savedDeclaration);
+  const { cwd } = f.show();
+  ppAtTerminal(f, "thread", "resolve", "demo", f.id, "--keep-worktree", "--skip-copy");
   const retry = f.pp("thread", "cleanup", "demo", f.id);
   assert.ok(retry.ok, retry.out);
-  assert.match(f.board().working_copy.disposal.blocker, /explicit path keep/);
-  assert.ok(existsSync(cwd));
-  write(declaration, "{}");
-  assert.ok(f.pp("thread", "resolve", "demo", f.id, "--reopen").ok);
-  ppAtTerminal(f, "thread", "resolve", "demo", f.id, "--keep-worktree", "--force", "--skip-copy");
+  assert.match(retry.out, /--keep-worktree hold/);
   const sweep = f.pp("sweep", "demo", "--yes");
   assert.ok(sweep.ok, sweep.out);
   assert.ok(existsSync(cwd));
   assert.match(f.board().working_copy.disposal.blocker, /--keep-worktree hold/);
 });
 
-test("managed disposal: backend failure retains prior proof and changed contents get a fresh verified generation", async (t) => {
+test("managed disposal: verifies actual removal after Git errors, no-op and a lost result", async (t) => {
   const f = await managedFixture(t);
   assert.ok(f.start().ok);
-  const { cwd, thread_dir: td } = f.show();
-  const report = join(td, "report.md");
-  write(report, "verified report\n");
+  const { cwd, working_copy: w } = f.show();
   const bin = join(f.root, "bin"), realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
   const mode = join(f.root, "backend-mode");
   write(join(bin, "git"), `#!/usr/bin/env node
 const fs = require('node:fs'), args = process.argv.slice(2);
 const mode = fs.readFileSync(${JSON.stringify(mode)}, 'utf8');
-if (args.includes('status') && mode === 'bad-inspection') {
-  console.error('cannot inspect checkout files');
+if (args.includes('worktree') && args.includes('list') && mode === 'bad-registry') {
+  console.log('invalid registry');
   process.exit(0);
 }
 if (args.includes('worktree') && args.includes('remove')) {
@@ -2066,46 +1954,22 @@ process.exit(result.status ?? 1);
     }
     return result;
   };
-  write(mode, "bad-inspection");
+  write(mode, "bad-registry");
   const resolve = f.pp("thread", "resolve", "demo", f.id);
   assert.ok(resolve.ok, resolve.out);
   assert.ok(existsSync(cwd), resolve.out);
-  assert.match(f.board().working_copy.disposal.blocker, /cannot inspect checkout files/);
+  assert.match(f.board().working_copy.disposal.blocker, /malformed Git worktree registry/);
   write(mode, "refuse");
   retry(/backend worktree removal failed/);
-  const disposal = f.board().working_copy.disposal;
-  assert.equal(disposal.phase, "unknown");
-  const proof = disposal.evidence;
+  assert.equal(f.show().working_copy.disposal.phase, "unknown");
   write(mode, "noop");
   retry(/backend removal could not be verified/);
-  write(mode, "remove");
-  const record = f.p.path("threads", `${f.id}.json`);
-  const savedRecord = readFileSync(record, "utf8");
-  const incomplete = JSON.parse(savedRecord);
-  delete incomplete.working_copy.disposal.evidence;
-  write(record, JSON.stringify(incomplete));
-  renameSync(proof.path, `${proof.path}.backup`);
-  retry(/previous disposal has no verified evidence/);
-  assert.ok(!existsSync(proof.path));
-  renameSync(`${proof.path}.backup`, proof.path);
-  write(record, savedRecord);
-  const saved = join(proof.path, "files", relative(cwd, report));
-  const bundle = join(proof.path, "commits.bundle"), original = readFileSync(bundle);
-  rmSync(bundle);
-  retry(/evidence missing or corrupt: commits.bundle/);
-  write(bundle, original);
-  write(saved, "copied but corrupted\n");
-  retry(/evidence missing or corrupt: .*report.md/);
-  write(saved, "verified report\n");
-  write(report, "changed after verification\n");
+  assert.equal(f.show().working_copy.disposal.phase, "unknown");
   write(mode, "lost-result");
   const interrupted = retry();
   assert.ok(!existsSync(cwd), interrupted.out);
-  const changed = f.show().working_copy.disposal;
-  assert.equal(changed.phase, "unknown");
-  assert.notEqual(changed.evidence.path, proof.path);
-  assert.equal(readFileSync(saved, "utf8"), "verified report\n");
-  assert.equal(readFileSync(join(changed.evidence.path, "files", relative(cwd, report)), "utf8"), "changed after verification\n");
+  assert.ok(!existsSync(w.identity.git_dir));
+  assert.equal(f.show().working_copy.disposal.phase, "unknown");
   const reconciled = retry();
   assert.equal(f.show().working_copy.disposal.phase, "removed", reconciled.out);
 });
@@ -2190,55 +2054,35 @@ if (o !== '-o' || batch !== 'BatchMode=yes' || host !== 'fake-host') process.exi
 const target = process.env.FAKE_SSH_LOSE_REMOVAL;
 const existed = target && existsSync(target);
 const input = process.env.FAKE_SSH_DROP_REMOVAL ? readFileSync(0) : undefined;
-if (input?.includes('"action":"remove"')) process.exit(255);
-const script = process.env.FAKE_LSOF_DENIED_PATH ? command.replace('NODE_PATH= node -e', 'NODE_PATH= node --require "$FAKE_SSH_FS_PROBE" -e') : command;
-const r = spawnSync('sh', ['-c', script], { input, stdio: [input ? 'pipe' : 'inherit', 'pipe', 'pipe'], maxBuffer: 48 * 1024 * 1024 });
+if (input?.includes('"action":"remove-resolved"')) process.exit(255);
+const r = spawnSync('sh', ['-c', command], { input, stdio: [input ? 'pipe' : 'inherit', 'pipe', 'pipe'] });
 if (existed && !existsSync(target)) process.exit(255);
-let output = r.stdout || '';
-if (process.env.FAKE_SSH_DAMAGE_BUNDLE && String(output).includes('"bundle":')) {
-  const response = JSON.parse(output);
-  response.bundle = Buffer.from('not a Git bundle').toString('base64');
-  output = JSON.stringify(response);
-}
-process.stdout.write(output);
+process.stdout.write(r.stdout || '');
 process.stderr.write(r.stderr || '');
 process.exitCode = r.status ?? 1;
 `, { mode: 0o755 });
-  writeFileSync(join(bin, "lsof"), `#!/bin/sh
-if [ -n "$FAKE_LSOF_NEW_FILE" ]; then
-  if [ -f "$FAKE_LSOF_MARKER" ]; then
-    mkdir -p "$(dirname "$FAKE_LSOF_NEW_FILE")" && printf 'new data\\n' > "$FAKE_LSOF_NEW_FILE" || exit 1
-  else
-    : > "$FAKE_LSOF_MARKER" || exit 1
-  fi
-fi
-printf 'p1\\000\\nfcwd\\000n%s\\000\\n' "\${FAKE_LSOF_PATH:-/}"
-`, { mode: 0o755 });
-  writeFileSync(join(bin, "mount"), `#!/bin/sh
-printf 'fixture on / (fixture)\\n'
-if [ -n "$FAKE_MOUNT_PATH" ]; then
-  printf 'fixture on %s (fixture)\\n' "$FAKE_MOUNT_PATH"
-fi
-`, { mode: 0o755 });
-  writeFileSync(join(bin, "findmnt"), `#!/bin/sh
-printf '/\\n'
-if [ -n "$FAKE_MOUNT_PATH" ]; then
-  printf '%s\\n' "$FAKE_MOUNT_PATH"
-fi
-`, { mode: 0o755 });
-  f.env.FAKE_SSH_FS_PROBE = join(bin, "denied-path.cjs");
-  writeFileSync(f.env.FAKE_SSH_FS_PROBE, `const fs = require('node:fs');
-const lstat = fs.lstatSync;
-fs.lstatSync = (path, ...args) => {
-  if (String(path) === process.env.FAKE_LSOF_DENIED_PATH) throw Object.assign(new Error('injected stat denial: ' + path), { code: 'EACCES' });
-  return lstat(path, ...args);
-};
-`);
   f.env.PATH = `${bin}:${f.env.PATH}`;
+  fakeMounts(f);
   write(f.env.PP_CONFIG, JSON.stringify({ profiles: { fake: { provider: "claude/fake-model" } }, machines: { remote: { url: f.env.PASEO_URL, ssh: "fake-host" } } }));
   const started = f.start("--machine", "remote");
   assert.ok(started.ok, started.out);
   return f;
+}
+
+function fakeMounts(f) {
+  const bin = join(f.root, "mount-bin");
+  mkdirSync(bin, { recursive: true });
+  for (const [command, format] of [["mount", "fixture on %s (fixture)"], ["findmnt", "%s"]]) {
+    writeFileSync(join(bin, command), `#!/bin/sh
+[ "$FAKE_MOUNT_FAIL" = 1 ] && exit 2
+if [ -n "$FAKE_MOUNT_REPLACE_MARKER" ]; then
+  printf 'replacement\\n' > "$FAKE_MOUNT_REPLACE_MARKER" || exit 1
+fi
+printf '${format}\\n' /
+[ -z "$FAKE_MOUNT_PATH" ] || printf '${format}\\n' "$FAKE_MOUNT_PATH"
+`, { mode: 0o755 });
+  }
+  f.env.PATH = `${bin}:${f.env.PATH}`;
 }
 
 for (const remote of [false, true]) {
@@ -2261,12 +2105,12 @@ for (const remote of [false, true]) {
       remapped[key] = `${BigInt(device) + 1n}:${inode}`;
     }
     setIdentity(remapped);
-    const unclassified = join(w.path, "pending.txt");
-    write(unclassified, "unclassified file\n");
+    write(join(w.path, "pending.txt"), "unclassified file\n");
+    git(f.repo, "worktree", "lock", w.path);
     const resolved = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
     assert.ok(resolved.ok, resolved.out);
-    assert.match(resolved.out, /unclassified (SSH )?file: pending\.txt/);
-    rmSync(unclassified);
+    assert.match(resolved.out, /registration is missing, ambiguous or locked/);
+    git(f.repo, "worktree", "unlock", w.path);
 
     const cleanup = () => f.pp("thread", "cleanup", "demo", f.id);
     const retained = (pattern) => {
@@ -2278,22 +2122,22 @@ for (const remote of [false, true]) {
     for (const key of ["directory", "registration"]) {
       const [device, inode] = remapped[key].split(":");
       setIdentity({ ...remapped, [key]: `${device}:${BigInt(inode) + 1n}` });
-      retained(/worktree kept: .*worktree identity does not match/);
+      retained(/worktree identity does not match/);
     }
     setIdentity({ ...remapped, directory: w.identity.directory });
-    retained(/worktree kept: .*worktree identity does not match/);
+    retained(/worktree identity does not match/);
     setIdentity(remapped);
     const marker = join(w.identity.git_dir, "pp-working-copy");
     const generation = readFileSync(marker);
     rmSync(marker);
-    retained(/worktree kept: .*worktree identity does not match/);
+    retained(/unsafe Git registration file/);
     assert.ok(!existsSync(marker));
     write(marker, generation);
 
     const backlink = join(w.identity.git_dir, "gitdir");
     const link = readFileSync(backlink);
     write(backlink, `${f.wt}/.git\n`);
-    retained(/worktree kept: .*worktree identity could not be verified/);
+    retained(/worktree identity does not match/);
     write(backlink, link);
 
     const removed = cleanup();
@@ -2308,80 +2152,68 @@ for (const remote of [false, true]) {
   });
 }
 
-test("managed SSH disposal: independently restores preserved commits and binary data before verified removal", async (t) => {
+test("managed SSH disposal: dirty files and an undeclared commit do not block verified removal", async (t) => {
   const f = await sshDisposalFixture(t);
   const { cwd, branch, thread_dir: td, working_copy: w } = f.show();
-  git(cwd, "switch", "--detach", "HEAD");
-  git(cwd, "commit", "--allow-empty", "-qm", "detached result");
+  git(cwd, "commit", "--allow-empty", "-qm", "unmerged result");
   const commit = git(cwd, "rev-parse", "HEAD");
-  git(cwd, "switch", branch);
-  write(join(td, "cleanup.json"), JSON.stringify({ commits: [commit] }));
+  write(join(td, "cleanup.json"), JSON.stringify({ keep: [{ path: "." }], discard: [{ path: "missing" }] }));
   const bytes = Buffer.from([0, 255, 128, 10, 12]);
-  write(join(td, "library", "output.bin"), bytes);
+  write(join(cwd, "node_modules", "output.bin"), bytes);
+  write(join(cwd, "package.json"), '{"dirty": true}\n');
   const r = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
   assert.ok(r.ok, r.out);
   assert.ok(!existsSync(cwd), r.out);
   assert.ok(!existsSync(w.identity.git_dir), r.out);
   assert.ok(!git(f.repo, "worktree", "list", "--porcelain").includes(cwd), r.out);
   assert.equal(f.show().working_copy.phase, "removed");
-  const evidence = f.show().working_copy.disposal.evidence.path;
-  const restored = join(f.root, "restored.git");
-  git(f.root, "clone", "--mirror", join(evidence, "commits.bundle"), restored);
-  assert.equal(git(restored, "rev-parse", `refs/heads/saved/${commit}`), commit);
-  assert.deepEqual(readFileSync(join(evidence, "files", relative(cwd, td), "library", "output.bin")), bytes);
-  assert.equal(git(f.repo, "rev-parse", branch), w.baseline);
+  assert.equal(f.show().working_copy.disposal.evidence, undefined);
+  assert.equal(git(f.repo, "rev-parse", branch), commit);
 });
 
-test("managed SSH disposal: retains a worktree occupied through a path alias until released", async (t) => {
+test("managed SSH disposal: preserves a separate Git worktree registered inside the resolved one", async (t) => {
   const f = await sshDisposalFixture(t);
   const { cwd } = f.show();
-  const alias = join(f.root, "checkout-alias");
-  symlinkSync(cwd, alias);
-  f.env.FAKE_LSOF_PATH = alias;
+  const nested = join(cwd, "nested");
+  git(f.repo, "worktree", "add", "-qb", "independent", nested);
   const r = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
   assert.ok(r.ok, r.out);
-  assert.match(r.out, /SSH worktree occupied by process/);
-  assert.ok(existsSync(cwd), r.out);
+  assert.match(r.out, /dependency uses this worktree/);
+  assert.ok(existsSync(nested), r.out);
   assert.equal(f.show().working_copy.disposal.phase, "retained");
-  delete f.env.FAKE_LSOF_PATH;
+  const moved = join(f.root, "independent");
+  git(f.repo, "worktree", "move", nested, moved);
   const retry = f.pp("thread", "cleanup", "demo", f.id);
   assert.ok(retry.ok, retry.out);
   assert.ok(!existsSync(cwd), retry.out);
+  assert.ok(existsSync(moved));
   assert.equal(f.show().working_copy.disposal.phase, "removed");
 });
 
-test("managed SSH disposal: tolerates unreadable open paths outside the worktree but refuses an alias inside", async (t) => {
+test("managed SSH disposal: targets only the registered path even when its `.git` points elsewhere", async (t) => {
   const f = await sshDisposalFixture(t);
-  const { cwd } = f.show();
-  const alias = join(f.root, "unreadable-alias");
-  symlinkSync(cwd, alias);
-  f.env.FAKE_LSOF_PATH = f.env.FAKE_LSOF_DENIED_PATH = join(alias, "unreadable");
-  const r = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
-  assert.ok(r.ok, r.out);
-  assert.match(r.out, /SSH worktree occupied by process/);
-  assert.ok(existsSync(cwd), r.out);
-  assert.equal(f.show().working_copy.disposal.phase, "retained");
-  f.env.FAKE_LSOF_PATH = f.env.FAKE_LSOF_DENIED_PATH = join(f.root, "unreadable");
-  const retry = f.pp("thread", "cleanup", "demo", f.id);
-  assert.ok(retry.ok, retry.out);
-  assert.ok(!existsSync(cwd), retry.out);
-  assert.equal(f.show().working_copy.disposal.phase, "removed");
+  const { cwd, working_copy: w } = f.show();
+  const path = f.p.path("threads", `${f.id}.json`);
+  const record = JSON.parse(readFileSync(path));
+  write(path, JSON.stringify({ ...record, status: "resolved" }));
+  write(join(cwd, ".git"), readFileSync(join(f.wt, ".git")));
+  const cleanup = f.pp("thread", "cleanup", "demo", f.id);
+  assert.ok(cleanup.ok, cleanup.out);
+  assert.match(cleanup.out, /worktree identity could not be verified/);
+  assert.ok(existsSync(w.identity.git_dir) && existsSync(cwd) && existsSync(f.wt));
 });
 
-test("managed SSH disposal: accepts escaped open paths outside the worktree but refuses an escaped alias inside", async (t) => {
+test("managed SSH disposal: removes an owned stale registration after its directory is gone", async (t) => {
   const f = await sshDisposalFixture(t);
-  const { cwd } = f.show();
-  symlinkSync(cwd, join(f.root, "alias-é"));
-  f.env.FAKE_LSOF_PATH = join(f.root, String.raw`alias-\xc3\xa9`, "unlinked file");
-  const r = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
-  assert.ok(r.ok, r.out);
-  assert.match(r.out, /SSH worktree occupied by process/);
-  assert.ok(existsSync(cwd), r.out);
-  assert.equal(f.show().working_copy.disposal.phase, "retained");
-  f.env.FAKE_LSOF_PATH = join(f.root, String.raw`font-\xe3\x83\x92 W6.ttc`);
+  const { cwd, working_copy: w } = f.show();
+  const path = f.p.path("threads", `${f.id}.json`);
+  const record = JSON.parse(readFileSync(path));
+  write(path, JSON.stringify({ ...record, status: "resolved" }));
+  rmSync(cwd, { recursive: true });
   const retry = f.pp("thread", "cleanup", "demo", f.id);
   assert.ok(retry.ok, retry.out);
-  assert.ok(!existsSync(cwd), retry.out);
+  assert.ok(!existsSync(w.identity.git_dir), retry.out);
+  assert.ok(existsSync(f.wt));
   assert.equal(f.show().working_copy.disposal.phase, "removed");
 });
 
@@ -2391,7 +2223,7 @@ test("managed SSH disposal: reconciles a lost removal reply and keeps a merged-r
   f.env.FAKE_SSH_LOSE_REMOVAL = cwd;
   const r = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
   assert.ok(r.ok, r.out);
-  assert.match(r.out, /SSH cleanup connection or inspection failed/);
+  assert.match(r.out, /SSH cleanup connection failed/);
   assert.equal(f.show().working_copy.disposal.phase, "unknown");
   assert.ok(!existsSync(cwd));
   assert.ok(!existsSync(w.identity.git_dir));
@@ -2411,7 +2243,7 @@ test("managed SSH disposal: does not resend an uncertain removal when the checko
   f.env.FAKE_SSH_DROP_REMOVAL = "1";
   const r = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
   assert.ok(r.ok, r.out);
-  assert.match(r.out, /SSH cleanup connection or inspection failed/);
+  assert.match(r.out, /SSH cleanup connection failed/);
   assert.equal(f.show().working_copy.disposal.phase, "unknown");
   delete f.env.FAKE_SSH_DROP_REMOVAL;
   const retry = f.pp("thread", "cleanup", "demo", f.id);
@@ -2419,9 +2251,10 @@ test("managed SSH disposal: does not resend an uncertain removal when the checko
   assert.match(retry.out, /will not send another SSH removal/);
   assert.ok(existsSync(cwd) && existsSync(w.identity.git_dir), retry.out);
   assert.equal(f.show().working_copy.disposal.phase, "unknown");
+  assert.match(f.pp("thread", "resolve", "demo", f.id, "--reopen").out, /unconfirmed SSH worktree removal/);
 });
 
-test("managed SSH disposal: retains a dependent, unclassified ignored data, or an unrestorable bundle", async (t) => {
+test("managed SSH disposal: protects a dependency through an alias and removes once the dependency is gone", async (t) => {
   const f = await sshDisposalFixture(t);
   const { cwd, working_copy: w } = f.show();
   const alias = join(f.root, "dependent-alias");
@@ -2429,42 +2262,29 @@ test("managed SSH disposal: retains a dependent, unclassified ignored data, or a
   const legacy = f.p.path("threads", `${f.legacy}.json`), old = readFileSync(legacy);
   write(legacy, JSON.stringify({ ...JSON.parse(old), machine: "remote", cwd: join(alias, "not-yet-created") }));
   const dependent = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
-  assert.match(dependent.out, /SSH dependency uses this worktree/);
+  assert.match(dependent.out, /dependency uses this worktree/);
   write(legacy, old);
   const unknown = join(cwd, "node_modules", "local-progress");
   write(unknown, "not disposable\n");
-  const retry = () => f.pp("thread", "cleanup", "demo", f.id);
-  const ignored = retry();
-  assert.match(ignored.out, /unclassified SSH file: node_modules\/local-progress/);
-  assert.equal(readFileSync(unknown, "utf8"), "not disposable\n");
-  rmSync(dirname(unknown), { recursive: true });
-  f.env.FAKE_SSH_DAMAGE_BUNDLE = "1";
-  const bad = retry();
-  assert.match(bad.out, /could not independently restore commits/);
-  assert.ok(existsSync(cwd) && existsSync(w.identity.git_dir), bad.out);
-  assert.equal(f.show().working_copy.disposal.evidence, undefined);
-  delete f.env.FAKE_SSH_DAMAGE_BUNDLE;
-  const good = retry();
+  const good = f.pp("thread", "cleanup", "demo", f.id);
   assert.ok(good.ok, good.out);
+  assert.ok(!existsSync(cwd) && !existsSync(w.identity.git_dir));
   assert.equal(f.show().working_copy.disposal.phase, "removed");
 });
 
-test("managed SSH disposal: a new ignored file during the last probe blocks removal", async (t) => {
+test("managed SSH disposal: rechecks identity after mount inspection", async (t) => {
   const f = await sshDisposalFixture(t);
-  const { cwd } = f.show();
-  const newFile = join(cwd, "node_modules", "new-progress");
-  f.env.FAKE_LSOF_NEW_FILE = newFile;
-  f.env.FAKE_LSOF_MARKER = join(f.root, "lsof-first-probe");
+  const { cwd, working_copy: w } = f.show();
+  f.env.FAKE_MOUNT_REPLACE_MARKER = join(w.identity.git_dir, "pp-working-copy");
   const r = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
   assert.ok(r.ok, r.out);
-  assert.ok(existsSync(newFile), r.out);
-  assert.equal(readFileSync(newFile, "utf8"), "new data\n");
-  assert.match(r.out, /SSH checkout changed after inspection/);
+  assert.ok(existsSync(cwd), r.out);
+  assert.match(r.out, /worktree identity does not match/);
   assert.equal(f.show().working_copy.disposal.phase, "retained");
 });
 
 for (const remote of [true, false]) {
-  test(`managed ${remote ? "SSH" : "local"} disposal: native Git catches a late untracked file despite repository config`, async (t) => {
+  test(`managed ${remote ? "SSH" : "local"} disposal: a late untracked file does not stop Git`, async (t) => {
     const f = remote ? await sshDisposalFixture(t) : await managedFixture(t);
     if (!remote) assert.ok(f.start().ok);
     const { cwd, working_copy: w } = f.show();
@@ -2473,19 +2293,26 @@ for (const remote of [true, false]) {
     mkdirSync(bin);
     writeFileSync(join(bin, "git"), `#!/bin/sh
 case " $* " in
-  *" worktree remove "*) printf 'late data\\n' > "$FAKE_GIT_NEW_FILE" || exit 1 ;;
+  *" worktree remove "*)
+    [ "$FAKE_GIT_REFUSE_REMOVE" != "1" ] || exit 42
+    printf 'late data\\n' > "$FAKE_GIT_NEW_FILE" || exit 1 ;;
 esac
 exec env PATH="$FAKE_GIT_REAL_PATH" git "$@"
 `, { mode: 0o755 });
     f.env.FAKE_GIT_NEW_FILE = join(cwd, "late-progress.txt");
     f.env.FAKE_GIT_REAL_PATH = f.env.PATH;
     f.env.PATH = `${bin}:${f.env.PATH}`;
-    const r = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
+    if (remote) f.env.FAKE_GIT_REFUSE_REMOVE = "1";
+    let r = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
+    if (remote) {
+      assert.match(r.out, /backend worktree removal failed/);
+      assert.equal(f.show().working_copy.disposal.phase, "retained");
+      delete f.env.FAKE_GIT_REFUSE_REMOVE;
+      r = f.pp("thread", "cleanup", "demo", f.id);
+    }
     assert.ok(r.ok, r.out);
-    assert.ok(existsSync(f.env.FAKE_GIT_NEW_FILE), r.out);
-    assert.equal(readFileSync(f.env.FAKE_GIT_NEW_FILE, "utf8"), "late data\n");
-    assert.ok(existsSync(w.identity.git_dir), r.out);
-    assert.notEqual(f.show().working_copy.disposal.phase, "removed");
+    assert.ok(!existsSync(cwd) && !existsSync(w.identity.git_dir), r.out);
+    assert.equal(f.show().working_copy.disposal.phase, "removed");
   });
 }
 
@@ -2495,7 +2322,7 @@ test("managed SSH disposal: retains a path with a mounted filesystem", async (t)
   f.env.FAKE_MOUNT_PATH = join(cwd, "tracked.txt");
   const r = f.pp("thread", "resolve", "demo", f.id, "--skip-copy");
   assert.ok(r.ok, r.out);
-  assert.match(r.out, /SSH worktree contains a mount: /);
+  assert.match(r.out, /worktree contains a mount: /);
   assert.ok(existsSync(cwd), r.out);
   assert.equal(f.show().working_copy.disposal.phase, "retained");
 });
@@ -2917,7 +2744,7 @@ test("managed holds: terminal-authorized indefinite hold and release; unknown le
   assert.ok(!existsSync(cwd));
 });
 
-test("managed holds: an expired deadline does not authorize removal of unknown files", async (t) => {
+test("managed holds: ticker reclaims a resolved worktree after its deadline even with new files", async (t) => {
   const f = await managedFixture(t);
   assert.ok(f.start().ok);
   const { cwd } = f.board();
@@ -2932,52 +2759,46 @@ test("managed holds: an expired deadline does not authorize removal of unknown f
   assert.match(f.board().working_copy.disposal.blocker, /hold: investigating/);
   write(library, "notes edited at home after resolve\n");
   const mystery = join(cwd, "new-data");
-  write(mystery, "not cleared for removal\n");
-  const tick = async () => assert.equal((await tickOnce(f, future, {}, future)).code, 0);
-  await tick();
-  assert.match(f.board().working_copy.disposal.blocker, /new-data/);
-  assert.equal(readFileSync(mystery, "utf8"), "not cleared for removal\n");
-  assert.equal(readFileSync(library, "utf8"), "notes edited at home after resolve\n");
-  rmSync(mystery);
-  await tick();
+  write(mystery, "new data after resolve\n");
+  const result = await tickOnce(f, future, {}, future);
+  assert.equal(result.code, 0, result.out);
   assert.equal(f.board().working_copy.phase, "removed");
   assert.ok(!existsSync(cwd));
   assert.equal(readFileSync(library, "utf8"), "notes edited at home after resolve\n");
 });
 
-test("managed cleanup visibility: concurrent blockers and durable, deduplicated exceptions", async (t) => {
+test("managed cleanup visibility: durable, deduplicated exceptions for backend checks", async (t) => {
   const f = await managedFixture(t);
   assert.ok(f.start().ok);
   const { cwd, working_copy: { nonce } } = f.board();
-  const bin = join(f.root, "bin"), probe = join(bin, "lsof");
-  write(probe, "#!/bin/sh\nexit 2\n");
-  chmodSync(probe, 0o755);
-  f.env.PATH = `${bin}:${f.env.PATH}`;
+  fakeMounts(f);
+  f.env.FAKE_MOUNT_FAIL = "1";
   const pp = (sub, ...args) => f.pp("thread", sub, "demo", f.id, ...args);
   assert.ok(pp("hold", "--reason", "diagnosing", "--until", "2099-01-01T00:00:00Z").ok);
   assert.ok(pp("resolve").ok);
   assert.equal(f.board().status, "resolved");
   const { blockers, actions } = f.board().working_copy;
-  assert.deepEqual(blockers, ["hold: diagnosing (until 2099-01-01T00:00:00.000Z)", "occupancy probe failed"]);
+  assert.deepEqual(blockers, ["hold: diagnosing (until 2099-01-01T00:00:00.000Z)"]);
   assert.ok(actions.some((a) => a.includes(`thread release demo ${f.id} --resource ${nonce}`)));
   assert.deepEqual(f.show().working_copy.blockers, blockers);
-  assert.match(pp("show").out, /occupancy probe failed/);
+  ppAtTerminal(f, "thread", "release", "demo", f.id, "--resource", nonce);
   const exceptions = () => f.pp("inbox", "list", "demo").out.split("\n").filter((line) => line.includes("[cleanup]"));
   const tick = async () => assert.equal((await tickOnce(f, new Date().toISOString(), {})).code, 0);
   await tick();
   const [original] = exceptions();
-  assert.match(original, /occupancy probe failed/);
+  assert.match(pp("show").out, /worktree mount inspection failed/);
+  assert.match(original, /worktree mount inspection failed/);
   assert.equal(exceptions().length, 1);
   assert.ok(f.pp("inbox", "done", "demo", original.split("\t")[0]).ok);
   await tick();
   assert.equal(exceptions().length, 0);
-  write(probe, `#!/bin/sh\nprintf 'p12345\\000\\nfcwd\\000n%s\\000\\n' '${cwd}'\n`);
+  delete f.env.FAKE_MOUNT_FAIL;
+  f.env.FAKE_MOUNT_PATH = join(cwd, "mounted");
   await tick();
-  assert.match(exceptions()[0], /occupied by process 12345/);
-  write(probe, `#!/bin/sh\nprintf 'p12346\\000\\nfcwd\\000n%s\\000\\n' '${cwd}'\n`);
+  assert.match(exceptions()[0], /worktree contains a mount/);
   await tick();
   assert.equal(exceptions().length, 1);
-  assert.match(f.board().working_copy.blockers.join(" "), /occupied by process 12346/);
+  assert.match(f.board().working_copy.blockers.join(" "), /worktree contains a mount/);
   assert.ok(existsSync(cwd));
 });
 
@@ -3049,7 +2870,7 @@ process.exit(r.status ?? 1);
   }
 });
 
-test("managed retries: fresh tickers recheck a condition, occupancy, and evidence after a thread resolves", async (t) => {
+test("managed retries: ticker reclaims a worktree when its hold condition resolves and mount is gone", async (t) => {
   const f = await managedFixture(t);
   assert.ok(f.start().ok);
   const other = `t-${Number(f.id.slice(2)) + 1}`;
@@ -3058,11 +2879,8 @@ test("managed retries: fresh tickers recheck a condition, occupancy, and evidenc
   assert.match(pp(f.id, "hold", "--reason", "waiting", "--until-resolved", f.id).out, /another unresolved thread/);
   assert.ok(pp(f.id, "hold", "--reason", "waiting", "--until-resolved", other).ok);
   const { cwd } = f.board();
-  const probe = join(f.root, "bin", "lsof");
-  const probeWith = (path) => write(probe, `#!/bin/sh\nprintf 'p12345\\000\\nfcwd\\000n%s\\000\\n' '${path}'\n`);
-  probeWith(cwd);
-  chmodSync(probe, 0o755);
-  f.env.PATH = `${dirname(probe)}:${f.env.PATH}`;
+  fakeMounts(f);
+  f.env.FAKE_MOUNT_PATH = join(cwd, "mounted");
   assert.ok(pp(f.id, "resolve").ok);
   const tick = async () => {
     const r = await tickOnce(f, new Date().toISOString(), {});
@@ -3071,20 +2889,17 @@ test("managed retries: fresh tickers recheck a condition, occupancy, and evidenc
   };
   assert.match((await tick()).working_copy.disposal.blocker, /hold: waiting/);
   assert.ok(pp(other, "resolve").ok);
-  assert.match((await tick()).working_copy.disposal.blocker, /occupied by process 12345/);
+  assert.match((await tick()).working_copy.disposal.blocker, /worktree contains a mount/);
   assert.ok(existsSync(cwd));
-  write(join(cwd, "unique-data"), "not yet preserved\n");
-  probeWith(f.root);
-  assert.match((await tick()).working_copy.disposal.blocker, /unique-data/);
-  assert.ok(existsSync(cwd));
-  rmSync(join(cwd, "unique-data"));
+  write(join(cwd, "unique-data"), "new data after resolve\n");
+  delete f.env.FAKE_MOUNT_PATH;
   const removed = await tick();
   assert.equal(removed.status, "resolved");
   assert.equal(removed.working_copy.disposal.phase, "removed");
   assert.ok(!existsSync(cwd));
 });
 
-test("managed disposal: ticker finishes the thread and removes only unoccupied, dependency-free copies", async (t) => {
+test("managed disposal: ticker finishes the thread and protects mounts and dependent resources", async (t) => {
   const f = await managedFixture(t);
   for (let i = 0; i < 3; i++) assert.ok(f.start().ok);
   const idAt = (offset) => `t-${Number(f.id.slice(2)) + offset}`;
@@ -3101,17 +2916,15 @@ test("managed disposal: ticker finishes the thread and removes only unoccupied, 
   write(record(f.id), JSON.stringify(main));
   const progress = f.pp("report", "--thread", `demo/${f.id}`, "--percent", "100");
   assert.ok(progress.ok, progress.out);
-  const bin = join(f.root, "bin"), probe = join(bin, "lsof");
-  write(probe, `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(`p12345\0\nfcwd\0n${extras[0].path}\0\n`)});\n`);
-  chmodSync(probe, 0o755);
-  f.env.PATH = `${bin}:${f.env.PATH}`;
+  fakeMounts(f);
+  f.env.FAKE_MOUNT_PATH = extras[0].path;
   const tick = await tickOnce(f, new Date().toISOString(), { [reviewed]: { state: "MERGED" } });
   assert.equal(tick.code, 0, tick.out);
   const initial = f.board();
   assert.equal(initial.status, "resolved", tick.out);
   assert.equal(initial.working_copy.disposal.phase, "removed");
   assert.ok(!existsSync(main.cwd));
-  assert.match(initial.working_copies[0].disposal.blocker, /occupied by process 12345/);
+  assert.match(initial.working_copies[0].disposal.blocker, /worktree contains a mount/);
   assert.ok(existsSync(extras[0].path));
   assert.equal(initial.working_copies[1].disposal.phase, "removed");
   assert.ok(!existsSync(extras[1].path));
@@ -3121,13 +2934,9 @@ test("managed disposal: ticker finishes the thread and removes only unoccupied, 
     assert.ok(r.ok, r.out);
     return f.board().working_copies[0].disposal;
   };
-  write(probe, "#!/bin/sh\nprintf 'invalid data\\000\\n'\n");
-  assert.match(cleanup().blocker, /occupancy probe returned malformed output/);
-  write(probe, "#!/bin/sh\nexit 1\n");
-  assert.match(cleanup().blocker, /occupancy probe failed/);
+  delete f.env.FAKE_MOUNT_PATH;
   const brokenRecord = record(idAt(2));
   write(brokenRecord, "not-json");
-  rmSync(probe);
   assert.match(cleanup().blocker, /dependency inspection failed/);
   const ref = JSON.parse(readFileSync(record(f.id), "utf8"));
   ref.working_copies.push({ ...extras[1], nonce: "dependent-snapshot", backend: "snapshot", phase: "ready", disposal: undefined, depends_on: [extras[0].nonce] });
@@ -3213,6 +3022,13 @@ test("managed worktree: missing or substituted checkout blocks execution and cle
   assert.ok(!resolved.ok, resolved.out);
   assert.match(resolved.out, /identity does not match/);
   assert.equal(f.show().agent_id, row.agent_id);
+  const path = f.p.path("threads", `${f.id}.json`);
+  const record = JSON.parse(readFileSync(path));
+  write(path, JSON.stringify({ ...record, status: "resolved" }));
+  const cleanup = f.pp("thread", "cleanup", "demo", f.id);
+  assert.ok(cleanup.ok, cleanup.out);
+  assert.match(cleanup.out, /worktree kept: .*worktree identity does not match/);
+  assert.equal(f.show().working_copy.disposal.phase, "retained");
   assert.ok(existsSync(saved));
   assert.equal(readFileSync(join(row.thread_dir, "report.md"), "utf8"), "replacement report\n");
 });
@@ -3368,20 +3184,20 @@ test("CLI and ticker: follow reviewed PRs and resolve only the merged, finished 
   assert.ok(digest.includes(`${ownUrl} merged`));
   for (const { kind, url, row } of cases.filter(({ kind }) => kind !== "both")) {
     const current = show(row.id);
-    const staysOpen = ["closed", "invalid"].includes(kind), keepsWorktree = staysOpen || ["keep", "commits"].includes(kind);
+    const staysOpen = ["closed", "invalid"].includes(kind);
     assert.equal(current.status, staysOpen ? "open" : "resolved", kind);
     assert.equal(current.pr, "", kind);
     assert.equal(current.pr_state, "", kind);
-    assert.equal(existsSync(row.cwd), keepsWorktree, kind);
-    assert.equal(git(repo, "branch", "--list", row.branch) !== "", keepsWorktree, kind);
-    if (kind === "commits") assert.match(current.working_copy.disposal.blocker, /commit .*not declared/);
+    assert.equal(existsSync(row.cwd), staysOpen, kind);
+    assert.equal(git(repo, "branch", "--list", row.branch) !== "", staysOpen || kind === "commits", kind);
     if (staysOpen) continue;
+    assert.equal(current.working_copy.disposal.phase, "removed", kind);
     assert.equal(current.resolved_reason, "reviewed PR merged", kind);
     assert.ok(digest.includes(`${url} merged`), kind);
   }
   assert.equal((digest.match(/closed without merging/g) ?? []).length, 1, digest);
   assert.equal((digest.match(/`Reviewed-PR:` line is not/g) ?? []).length, 1, digest);
-  assert.match(digest, /commit .*not declared for preservation/);
+  assert.match(digest, /branch .* kept: it has its own commits or moved since creation/);
   assert.doesNotMatch(digest, /PR ignored|routine .* prompted/);
   t.diagnostic(digest.split("\n").filter((line) => /closed without merging|was resolved|`Reviewed-PR:` line is not/.test(line)).join("\n"));
 });

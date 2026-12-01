@@ -1,19 +1,22 @@
 # 线程 resolve 后的清理
 
-线程 resolve 时自动清理它留下的东西。只删能确认属于这个线程、并且确实可以丢掉的东西；拿不准就保留，并写下原因。
+线程 resolve 后，PP 按资源记录处理工作副本。`pp thread cleanup <slug> <id> --dry-run` 可预览，ticker 和 `pp sweep` 会重试托管 Git worktree 的回收。
 
-已登记工作副本按资源检查回收；下面的旧清理流程仅保留为明确指定历史线程时的兼容行为，不代表接管。针对未接管的旧 Git worktree / OVNFS 线程，ticker 可以记录线程完成，但不会清理、归档其工作区或删除分支。托管资源的回收不运行下文的逐项清理及 Codebase Memory 索引清理。
+## 托管 Git worktree
 
-本机和 SSH 的托管 Git worktree 均须先确认 Agent 已归档、资源没有保留约束，再按资源检查。对于 PP 创建的 worktree，设备号可以变更。PP 仍须核对实际路径、Git 的双向登记、原创建标记及两个目录各自的 inode。两个目录是同属一个设备还是分属不同设备，也须与登记一致。删除前按本次清理观测到的完整身份复查。
+本机和 SSH 的托管 Git worktree 在所属线程 `resolved` 后可回收。PP 用 `git worktree remove --force` 删除已核实的工作树。该操作会丢弃目录内的改动、未跟踪和忽略文件、子模块，以及仅由工作树私有 Git 元数据保存的历史。已完成、仍有旧回收阻碍的线程适用同一规则。
 
-SSH 回收只使用已配置的连接。
+- 最终复制 report 和 library 是 resolve 的一部分。已 resolve 的线程单独报告复制和 Agent 归档的错误，并继续回收。工作树内的 `cleanup.json`、Git 内容、进程占用和历史归档证据不参与回收判断。`thread hold`、`--keep-worktree` 和 Git 工作树锁用于显式保留。
+- PP 核对规范路径、源仓库、双向 Git 登记、创建标记及 inode。PP 创建的工作树可接受设备号变化，两个目录的 inode 及同设备或跨设备关系须匹配。正式删除前复核当前身份，同时保护其他资源的依赖和工作树内的挂载。
+- 工作树已不存在时，PP 可回收仍属于它的 Git 登记。只有工作树、Git 管理目录和该条登记均已消失才记录 `removed`。本机 Git 返回失败或结果不确定时，后续重试会重新核对。源仓库与共享 Git 分支各自按原有规则管理。
+- SSH 使用已配置的连接，需要远端 Node.js、Git 和 `mount`（macOS）或 `findmnt`（Linux）。已收到明确失败时，PP 可重试删除。SSH 连接中断时，重试只核实结果。工作树仍在时，PP 保持 `unknown`，并且暂停线程的 reopen，直到这次删除能够确认。
+- SSH 删除进程异常退出可能留下 `<远端 Git common dir>/pp-disposal-<working_copy.nonce>.lock`。管理员可用 `git -C <源仓库> rev-parse --path-format=absolute --git-common-dir` 和 `pp thread show <slug> <id> --json` 找到它。确认相应请求和 Git 进程均已结束后，可移除该空目录；PP 会继续核实未知结果。
 
-- 在远端核对创建登记、目录和 Git 管理记录，以及同机器路径引用、已登记依赖、挂载、占用、原始 reflog、index 和文件内容。Git 忽略规则不授予删除权限。需要远端 Node.js、Git、`lsof` 及 macOS 的 `mount` 或 Linux 的 `findmnt`。副本内部挂载、探测或读取失败、超出 10,000 项或 32 MiB 的检查和传输预算都阻止删除。
-- 把提交 bundle 和已分类的普通文件传回 PP 所在机器；在副本外独立恢复并校验提交、核对文件字节、同步归档。然后在远端重检，只用非强制 `git worktree remove`。只有原仓库登记、worktree 目录和 Git 管理目录均确认不存在时才记录已回收。SSH 断开时保留未知状态；重试可核对并确认已删除。若副本仍存在，当前没有能证明原请求已结束且不会迟到执行的远端凭据，PP 不重发删除。
-- 不自动删 SSH 分支：缺少分支身份与 reflog 的删除核验。未接管的 SSH worktree、复杂的私有 Git 元数据、依赖替代对象库的仓库和声明 `discard` 也保留；目前没有远端 `discard` 路径与成品验证。`lsof` 只覆盖 SSH 会话可见的进程；对于不可读的路径，只能检查最近可解析的祖先，不能证明不可见的别名或其他机器、命名空间没有占用。最终检查和 Git 删除不是由同一个原子操作完成，不能隔离未登记的外部写入。不要绕过阻碍强制删除。
-- 若远端删除进程异常退出并遗留锁，锁目录是 `<远端 Git common dir>/pp-disposal-<working_copy.nonce>.lock`。用 `git -C <源仓库> rev-parse --path-format=absolute --git-common-dir` 查前半段，用 `pp thread show <slug> <id> --json` 查 nonce。管理员确认该次 SSH 请求和所有相关 Git 进程均已结束、不会再执行后，才可在远端用 `rmdir -- <锁目录>` 移除该空目录。移除锁不会清除 PP 的未知回收状态，也不会让 PP 重发不确定的请求。
+## 历史兼容清理
 
-## 归属规则（只有这一条）
+下面的逐项清理和索引规则用于目录线程及显式清理的历史线程。Ticker 对未接管的历史 Git worktree 和 OVNFS 资源仅记录状态。历史 Git worktree 可通过 `thread discover` 和 `thread adopt` 纳入托管，具体规则见[记录与重试](#记录与重试)。
+
+### 归属规则
 
 先检查完、列出索引，最后才删：
 
@@ -95,7 +98,7 @@ worktree 删除前要满足这些条件，任何一条不满足就保留并写�
 
 ## 记录与重试
 
-每次运行都会重写这两个文件：
+历史兼容清理每次运行都会重写这两个文件：
 
 - `threads/<id>.cleanup.json`：`run`、`state`（`complete`，或有 failed 时为 `partial`）、`archive`（这次最终拷贝的结果：`complete`、`partial`、`missing`（附 `archive_missing`）、`unknown`（家里有 library 但没有完整拷贝的记录，附 `archive_unknown`）、重试时可能是 `failed`，用 `--skip-copy` 时为 `skipped`）、`archive_agent`（写这条记录时线程的 agent id）、`removed_kib`，以及每一项的 kind、target、status（removed、gone、kept、failed、skipped）、reason、kib，还有这次用的声明。
 - `threads/<id>.cleanup.md`：同样内容的表格。

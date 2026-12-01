@@ -1,4 +1,3 @@
-// Registered copies use their own evidence gate. A copy-home result alone never authorizes removal.
 import { closeSync, constants, copyFileSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -8,6 +7,8 @@ import * as gitCopy from "./working-copy.mjs";
 import * as ovnfs from "./managed-ovnfs.mjs";
 import { checkDiscard } from "./cleanup.mjs";
 import { ownershipRecords } from "./reconciliation.mjs";
+import { lifecycleStdio } from "./lifecycle-lock.mjs";
+import { worktreeDisposal } from "./git-disposal.cjs";
 
 const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const inside = (p, root) => p === root || p.startsWith(root + "/");
@@ -35,16 +36,16 @@ function git(cwd, args, what, env, budget) {
   if (!r.ok || r.stderr) fail(`${what}: ${r.out}`);
   return r.stdout;
 }
-function checkDependencies(project, t, w, budget, remote) {
-  const targets = w.backend === "ovnfs" ? [w.path, w.identity.git_dir] : [w.path];
+function checkDependencies(project, t, w, budget, paths) {
+  const targets = [w.path, w.identity.git_dir];
   const overlaps = (p) => typeof p === "string" && isAbsolute(p) && targets.some((path) => inside(resolve(p), path) || Boolean(stat(p) && inside(realpathSync(p), path)));
-  const uses = (record, ...paths) => {
-    if (!remote) return record.machine === w.machine && paths.some(overlaps);
+  const uses = (record, ...references) => {
+    if (!paths) return record.machine === w.machine && references.some(overlaps);
     // Check explicit overlaps locally, but only disclose paths scoped to this machine.
-    if (record.machine !== w.machine) return paths.some((p) => typeof p === "string" && isAbsolute(p) && targets.some((path) => inside(resolve(p), path)));
-    for (const p of paths) if (p) {
+    if (record.machine !== w.machine) return references.some((p) => typeof p === "string" && isAbsolute(p) && targets.some((path) => inside(resolve(p), path)));
+    for (const p of references) if (p) {
       if (!isAbsolute(p)) fail("dependency path is not absolute");
-      remote.add(p);
+      paths.add(p);
     }
     return false;
   };
@@ -66,24 +67,8 @@ function checkDependencies(project, t, w, budget, remote) {
         if (deps.includes(w.nonce) || uses(r, r.path, r.source)) fail(`${other.id} resource ${r.nonce} depends on this worktree`);
       }
     }
-    if (!found || (!remote && (overlaps(w.source) || overlaps(project.root)))) fail("worktree registration, source or independent evidence location cannot be confirmed");
+    if (!found || (!paths && (overlaps(w.source) || overlaps(project.root)))) fail("worktree registration, source or independent evidence location cannot be confirmed");
   } catch (e) { fail(`dependency inspection failed: ${e.message}`); }
-}
-
-function sourceIdentity(w) {
-  const common = git(w.source, ["rev-parse", "--path-format=absolute", "--git-common-dir"], "cannot verify backend repository").trimEnd();
-  if (common !== dirname(dirname(w.identity.git_dir))) fail("backend repository does not match registration");
-  const st = lstatSync(common, { bigint: true });
-  if (!st.isDirectory()) fail("backend repository directory could not be verified");
-  return `${st.dev}:${st.ino}`;
-}
-
-function backendGone(w, manifest) {
-  if (stat(w.path) || stat(w.identity.git_dir)) return false;
-  if (sourceIdentity(w) !== manifest.repository) fail("backend repository identity changed");
-  const listing = git(w.source, ["worktree", "list", "--porcelain", "-z"], "cannot verify backend removal");
-  if (!listing.endsWith("\0\0") || listing.slice(0, -2).split("\0\0").some((r) => !r.startsWith("worktree /") || !r.includes("\0"))) fail("malformed backend worktree listing");
-  return !listing.split("\0").includes(`worktree ${w.path}`);
 }
 
 function checkOccupancy(paths, budget) {
@@ -170,23 +155,19 @@ function checkPrivateGit(w, budget) {
 }
 
 function inspect(t, w, { td, decl, d }, budget) {
-  const path = w.path, ovn = w.backend === "ovnfs";
-  const privateTips = ovn ? checkPrivateGit(w, budget) : [];
-  const run = (args, what) => git(path, args, what, ovn ? ovnfsGitEnv : undefined, budget);
+  const path = w.path;
+  const privateTips = checkPrivateGit(w, budget);
+  const run = (args, what) => git(path, args, what, ovnfsGitEnv, budget);
   const lines = (s) => s.trim().split("\n").filter(Boolean);
   const head = run(["rev-parse", "--verify", "HEAD^{commit}"], "cannot inspect HEAD").trim();
-  const baseline = ovn ? w.identity.initial_oid : w.baseline;
+  const baseline = w.identity.initial_oid;
   if (!oid.test(head) || !oid.test(baseline)) fail("cannot verify commit identity");
   const commits = d.commits ?? [];
   if (!Array.isArray(commits) || commits.some((c) => typeof c !== "string" || !oid.test(c))) fail("cleanup.json commits must be full commit IDs");
   if (stat(join(w.identity.git_dir, "modules"))) fail("worktree Git metadata contains submodule repositories");
-  const branch = `refs/heads/${w.branch}`;
-  const tips = ovn ? [...privateTips, ...lines(run(["rev-list", "--all", "--no-walk=unsorted"], "cannot inspect OVNFS private refs"))]
-    : [join(w.identity.git_dir, "logs", "HEAD"), join(dirname(dirname(w.identity.git_dir)), "logs", branch)]
-      .flatMap((log) => gitCopy.reflogTips(log, head.length));
-  const refs = ovn ? lines(run(["fsck", "--unreachable", "--no-progress"], "cannot inspect OVNFS unreachable objects")).filter((r) => r.startsWith("unreachable commit ")).map((r) => r.slice(19))
-    : lines(run(["for-each-ref", "--format=%(objectname)", "refs/bisect", "refs/worktree", "refs/rewritten", branch], "cannot inspect worktree refs"));
-  const candidates = [...new Set([head, ...tips, ...refs])];
+  const tips = lines(run(["rev-list", "--all", "--no-walk=unsorted"], "cannot inspect OVNFS private refs"));
+  const refs = lines(run(["fsck", "--unreachable", "--no-progress"], "cannot inspect OVNFS unreachable objects")).filter((r) => r.startsWith("unreachable commit ")).map((r) => r.slice(19));
+  const candidates = [...new Set([head, ...privateTips, ...tips, ...refs])];
   if (candidates.some((c) => !oid.test(c))) fail("cannot inspect worktree-local commits");
   const privateCommits = run(["rev-list", ...candidates, `^${baseline}`, "--not", ...commits], "cannot inspect private commits").trim();
   if (privateCommits) fail(`commit ${privateCommits.split("\n")[0]} not declared for preservation in cleanup.json commits`);
@@ -259,7 +240,7 @@ function inspect(t, w, { td, decl, d }, budget) {
   }
   walk(path);
   if (tracked.size) fail(`unclassified Git modifications: missing ${tracked.keys().next().value}`);
-  return { nonce: w.nonce, repository: ovn ? w.identity.registration : sourceIdentity(w), head, commits, files, ignored };
+  return { nonce: w.nonce, repository: w.identity.registration, head, commits, files, ignored };
 }
 
 const exclusions = (manifest) => manifest.ignored.map((p) => `/${p.replace(/[\\*?[\] ]/g, "\\$&")}\n`).join("");
@@ -336,10 +317,10 @@ function flush(path, recursive = false) {
   try { syncEvidence(fd, path); } finally { closeSync(fd); }
 }
 
-function verifyBundle(w, root, bundle, manifest) {
+function verifyBundle(root, bundle, manifest) {
   const stage = mkdtempSync(join(root, ".restore-"));
   try {
-    const run = (cwd, args, what) => git(cwd, args, what, w.backend === "ovnfs" || w.machine ? ovnfsGitEnv : undefined);
+    const run = (cwd, args, what) => git(cwd, args, what, ovnfsGitEnv);
     const restored = join(stage, "verify.git");
     run(stage, ["clone", "--quiet", "--mirror", "--", bundle, restored], "could not independently restore commits");
     if (run(restored, ["rev-parse", "HEAD^{commit}"], "could not verify restored HEAD").trim() !== manifest.head) fail("restored commit does not match worktree HEAD");
@@ -349,15 +330,12 @@ function verifyBundle(w, root, bundle, manifest) {
   } finally { rmSync(stage, { recursive: true, force: true }); }
 }
 
-function evidence(project, w, manifest, previous, transfer) {
+function evidence(project, w, manifest, previous) {
   const base = evidencePath(project, w), root = dirname(base);
   const hash = sha256(JSON.stringify(manifest));
   if (previous) {
     storedManifest(previous, base, w.nonce);
-    if (previous.manifest === hash) {
-      if (transfer) verifyBundle(w, root, join(previous.path, "commits.bundle"), manifest);
-      return previous;
-    }
+    if (previous.manifest === hash) return previous;
   }
   // Never replace a published generation, including proof from an earlier failed attempt.
   const generation = `${base}-${hash}`;
@@ -373,28 +351,23 @@ function evidence(project, w, manifest, previous, transfer) {
     if (!stat(path)?.isDirectory() || realpathSync(path) !== path || !stat(bundle)?.isFile() || realpathSync(bundle) !== bundle) fail("unverified published evidence path");
     const proof = { path, manifest: hash, bundle: sha256(readFileSync(bundle)) };
     verifyEvidence(proof, path, manifest);
-    verifyBundle(w, root, bundle, manifest);
+    verifyBundle(root, bundle, manifest);
     // The final deletion gate rechecks and syncs this generation, including its directory entries.
     return proof;
   }
   const stage = mkdtempSync(join(root, ".verify-"));
   try {
-    const bundle = join(stage, "commits.bundle");
-    if (transfer) writeFileSync(bundle, decodeRemoteBytes(transfer.bundle), { flag: "wx", mode: 0o600 });
-    else {
-      const source = join(stage, "source.git");
-      const run = (cwd, args, what) => git(cwd, args, what, w.backend === "ovnfs" ? ovnfsGitEnv : undefined);
-      run(stage, ["init", "--quiet", "--bare", "--initial-branch=main", `--object-format=${manifest.head.length === 64 ? "sha256" : "sha1"}`, source], "could not prepare bundle");
-      run(source, ["fetch", "--quiet", "--no-tags", "--", w.path, "HEAD:refs/heads/main", ...manifest.commits.map((c) => `${c}:refs/heads/saved/${c}`)], "could not save commits");
-      run(source, ["bundle", "create", bundle, "HEAD", "--all"], "could not create commit bundle");
-      rmSync(source, { recursive: true });
-    }
-    verifyBundle(w, root, bundle, manifest);
+    const bundle = join(stage, "commits.bundle"), source = join(stage, "source.git");
+    const run = (cwd, args, what) => git(cwd, args, what, ovnfsGitEnv);
+    run(stage, ["init", "--quiet", "--bare", "--initial-branch=main", `--object-format=${manifest.head.length === 64 ? "sha256" : "sha1"}`, source], "could not prepare bundle");
+    run(source, ["fetch", "--quiet", "--no-tags", "--", w.path, "HEAD:refs/heads/main", ...manifest.commits.map((c) => `${c}:refs/heads/saved/${c}`)], "could not save commits");
+    run(source, ["bundle", "create", bundle, "HEAD", "--all"], "could not create commit bundle");
+    rmSync(source, { recursive: true });
+    verifyBundle(root, bundle, manifest);
     for (const rel of Object.keys(manifest.files)) {
       const dst = join(stage, "files", rel);
       mkdirSync(dirname(dst), { recursive: true, mode: 0o700 });
-      if (transfer) writeFileSync(dst, decodeRemoteBytes(Object.hasOwn(transfer.data, rel) && transfer.data[rel]), { flag: "wx", mode: 0o600 });
-      else copyFileSync(join(w.path, rel), dst, constants.COPYFILE_EXCL);
+      copyFileSync(join(w.path, rel), dst, constants.COPYFILE_EXCL);
     }
     const text = JSON.stringify(manifest);
     writeFileSync(join(stage, "manifest.json"), text, { flag: "wx", mode: 0o600 });
@@ -487,135 +460,80 @@ export function deleteOvnfsCheckout(project, t, h, w, save) {
   }
 }
 
-function decodeRemoteBytes(value) {
-  if (typeof value !== "string") fail("missing SSH evidence bytes");
-  const bytes = Buffer.from(value, "base64");
-  if (bytes.toString("base64") !== value) fail("invalid SSH evidence bytes");
-  return bytes;
-}
-
-function remoteManifest(w, manifest) {
-  const digest = /^[a-f0-9]{64}$/;
-  if (!manifest || manifest.nonce !== w.nonce || !/^\d+:\d+$/.test(manifest.repository) || !oid.test(manifest.head) ||
-      !Array.isArray(manifest.commits) || manifest.commits.some((c) => typeof c !== "string" || !oid.test(c) || c.length !== manifest.head.length) ||
-      !manifest.files || typeof manifest.files !== "object" || Array.isArray(manifest.files)) fail("malformed SSH evidence manifest");
-  const files = Object.entries(manifest.files);
-  if (files.length > 10_000 || files.some(([p, hash]) => !digest.test(hash) || /[\x00-\x1f\x7f\\]/.test(p) || p.split("/").some((part) => !part || [".", "..", ".git"].includes(part))) ||
-      JSON.stringify(manifest.ignored) !== JSON.stringify(files.map(([p]) => p))) fail("malformed SSH evidence file list");
-  return manifest;
-}
-
-function remoteDisposal(project, t, h, w, action, expected) {
-  const dependencies = new Set();
-  if (action !== "status") checkDependencies(project, t, w, undefined, dependencies);
-  const { path, source, identity, nonce, baseline, branch } = w;
-  const data = JSON.stringify({ w: { path, source, identity, nonce, baseline, branch }, action, expected, dependencies: [...dependencies],
-    td: threadDirectory(t, w), pathKeep: action !== "status" && previousKeep(project, t, w) });
+function runWorktreeDisposal(h, w, action, expected, dependencies = []) {
+  const { path, source, identity, nonce } = w;
+  const request = { w: { path, source, identity, nonce, adoption: Boolean(w.adoption) }, action, expected, dependencies };
+  if (!h.remote) return worktreeDisposal(request, { stdio: lifecycleStdio() });
+  const data = JSON.stringify(request);
   if (Buffer.byteLength(data) >= 1024 * 1024) fail("SSH cleanup request exceeded its budget");
-  const program = readFileSync(new URL("./remote-disposal.cjs", import.meta.url), "utf8");
-  const r = h.shell(`NODE_OPTIONS= NODE_PATH= node -e '${program.replace(/'/g, "'\\''")}'`, undefined, data, 60_000, 48 * 1024 * 1024);
-  if (!r.ok || r.stderr) fail(`SSH cleanup connection or inspection failed${r.timedOut ? " (timeout)" : ""}${r.stderr ? `: ${r.stderr.trim().slice(0, 512)}` : ""}`);
+  const program = readFileSync(new URL("./git-disposal.cjs", import.meta.url), "utf8");
+  const r = h.shell(`NODE_OPTIONS= NODE_PATH= node -e '${program.replace(/'/g, "'\\''")}' -- pp-git-disposal`, undefined, data, 60_000);
+  if (!r.ok || r.stderr) fail(`SSH cleanup connection failed${r.timedOut ? " (timeout)" : ""}${r.stderr ? `: ${r.stderr.trim().slice(0, 512)}` : ""}`);
   let response;
   try { response = JSON.parse(r.stdout); }
   catch { fail("invalid SSH cleanup response"); }
   if (!response || typeof response !== "object" || Array.isArray(response)) fail("invalid SSH cleanup response");
-  if (typeof response.error === "string") fail(response.error.slice(0, 4096));
   return response;
 }
 
 export function dispose(project, t, h, w, options) {
   if (w.backend === "ovnfs") return retainOvnfs(project, t, h, w, options);
-  const { keepWorktree, agentArchived, dryRun, save, holdBlocker } = options;
-  const path = w.path;
+  const { keepWorktree, dryRun, save, holdBlocker } = options;
+  const target = h.remote ? "SSH worktree" : "worktree";
   const hold = holdBlocker || ((keepWorktree || w.kept_worktree) ? "explicit --keep-worktree hold" : "");
-  let proof = w.disposal?.evidence, pathKeep = w.disposal?.path_keep;
-  let phase = ["removing", "unknown", "removed"].includes(w.disposal?.phase) ? "unknown" : "retained";
-  const retained = (check) => {
-    const blocker = hold || check;
-    const detail = [...new Set([hold, check].filter(Boolean))].join("; ");
-    if (!dryRun) save({ phase, blocker, ...(hold ? { hold_blocker: hold, check_blocker: check } : {}), ...(pathKeep ? { path_keep: true } : {}), ...(proof ? { evidence: proof } : {}) });
-    return { gone: false, needsAttention: Boolean(check), note: `worktree kept: ${path}: ${detail}; thread cleanup retries` };
+  if (w.phase === "removed" && w.disposal?.phase === "removed") return { gone: true, note: `${target} already removed: ${w.path}` };
+  const previous = w.disposal ?? {};
+  let repository = previous.repository;
+  let phase = ["removing", "unknown"].includes(previous.phase) ? "unknown" : "retained";
+  const record = (phase, blocker = "") => {
+    if (!dryRun) save({ phase, blocker, ...(hold && { hold_blocker: hold, check_blocker: blocker === hold ? "" : blocker }),
+      ...(previous.evidence && { evidence: previous.evidence }), ...(repository && { repository }) });
   };
-  const withoutHold = () => {
-    const d = declaration(project, t, w);
-    pathKeep = d.keep;
-    if (pathKeep) fail("explicit path keep applies to this worktree");
-    return d;
+  const gone = (verb) => {
+    record("removed");
+    return { gone: true, note: `${target} ${verb}: ${w.path}` };
+  };
+  const run = (action, expected, dependencies) => {
+    const response = runWorktreeDisposal(h, w, action, expected, dependencies);
+    if (typeof response.blocked === "string") {
+      if (action === "remove-resolved") phase = "retained";
+      fail(response.blocked);
+    }
+    if (typeof response.error === "string") {
+      if (h.remote && action === "remove-resolved") phase = "retained";
+      fail(response.error);
+    }
+    if (typeof response.gone !== "boolean" || !/^\d+:\d+(?::\d+)?$/.test(response.repository)) fail("invalid worktree cleanup response");
+    return response;
   };
   try {
-    if (!agentArchived) fail("agent archive unconfirmed");
+    if (!dryRun && t.status !== "resolved") fail("thread is not resolved");
     if (w.machine !== t.machine || h.remote !== Boolean(w.machine)) fail("working-copy machine could not be confirmed");
-    if (w.owner !== t.id || w.backend !== "git-worktree" || !w.identity || !/^[a-f0-9-]{36}$/.test(w.nonce)) fail("unsupported or unconfirmed resource identity");
-    if (!proof && (phase === "unknown" || w.disposal?.phase === "archived")) {
-      phase = "unknown";
-      fail("previous disposal has no verified evidence");
+    if (w.owner !== t.id || w.backend !== "git-worktree" || w.phase !== "ready" || !w.identity) fail("unsupported or unconfirmed resource identity");
+    if (w.adoption && (h.remote || w.adoption.origin?.commit !== w.baseline || w.adoption.origin?.source !== w.source)) fail("historical worktree provenance cannot be verified");
+    if (hold) {
+      record(phase, hold);
+      return { gone: false, note: `${target} kept: ${w.path}: ${hold}` };
     }
-    if (h.remote) {
-      if (w.adoption) fail("historical SSH worktree provenance cannot be verified");
-      if (phase === "unknown") {
-        const manifest = remoteManifest(w, storedManifest(proof, evidencePath(project, w), w.nonce));
-        const status = remoteDisposal(project, t, h, w, "status", manifest);
-        if (status.gone === true) {
-          if (hold) return retained("");
-          verifyBundle(w, dirname(proof.path), join(proof.path, "commits.bundle"), manifest);
-          if (!dryRun && w.disposal.phase !== "removed") save({ phase: "removed", blocker: "", evidence: proof });
-          return { gone: true, note: `SSH worktree removal verified: ${path}` };
-        }
-        if (status.gone !== false) fail("SSH backend removal could not be verified");
-        fail("previous removal is unconfirmed; will not send another SSH removal without a fenced attempt result");
-      }
-      if (w.phase !== "ready") fail("SSH worktree is not ready for cleanup");
-      const verified = { ...w, identity: gitCopy.verifiedIdentity(h, w) };
-      const transfer = remoteDisposal(project, t, h, verified, dryRun || hold ? "inspect" : "capture");
-      pathKeep = transfer.pathKeep === true;
-      if (pathKeep) fail("explicit path keep applies to this SSH worktree");
-      const manifest = remoteManifest(w, transfer.manifest);
-      if (hold) return retained("");
-      if (dryRun) return { gone: false, note: `SSH worktree would be archived and removed if evidence verifies: ${path}` };
-      if (!transfer.data || typeof transfer.data !== "object" || typeof transfer.bundle !== "string") fail("missing SSH evidence transfer");
-      proof = evidence(project, w, manifest, proof, transfer);
-      verifyEvidence(proof, proof.path, manifest, { durable: true });
-      save({ phase: "archived", blocker: "", evidence: proof });
-      save({ phase: "removing", blocker: "", evidence: proof });
-      phase = "unknown";
-      const result = remoteDisposal(project, t, h, verified, "remove", manifest);
-      pathKeep = result.pathKeep === true;
-      if (pathKeep || typeof result.blocked === "string") {
-        phase = "retained";
-        fail(pathKeep ? "explicit path keep applies to this SSH worktree" : result.blocked.slice(0, 4096));
-      }
-      if (result.gone !== true) fail("SSH backend removal could not be verified");
-      save({ phase: "removed", blocker: "", evidence: proof });
-      return { gone: true, note: `SSH worktree removed: ${path}` };
+    if (phase === "unknown" && h.remote) {
+      const result = run("check-resolved", repository);
+      if (!result.gone) fail("previous removal is unconfirmed; will not send another SSH removal without a fenced attempt result");
+      repository = result.repository;
+      return gone("removal verified");
     }
-    if (phase === "unknown" && !stat(path)) {
-      const manifest = storedManifest(proof, evidencePath(project, w), w.nonce);
-      if (!backendGone(w, manifest)) fail("backend removal could not be verified");
-      if (hold) return retained("");
-      if (!dryRun && w.disposal.phase !== "removed") save({ phase: "removed", blocker: "", evidence: proof });
-      return { gone: true, note: `worktree removal verified: ${path}` };
-    }
-    const identity = gitCopy.verifiedIdentity(h, w);
-    const declared = withoutHold();
-    checkDependencies(project, t, w);
-    checkOccupancy([path]);
-    const manifest = inspect(t, w, declared);
-    if (proof) storedManifest(proof, evidencePath(project, w), w.nonce);
-    if (hold) return retained("");
-    if (dryRun) return { gone: false, note: `worktree would be archived and removed if evidence verifies: ${path}` };
-    proof = evidence(project, w, manifest, proof);
-    const rechecked = gitCopy.verifiedIdentity(h, w);
-    if (Object.keys(identity).some((key) => rechecked[key] !== identity[key])) fail("worktree identity changed during disposal");
-    checkDependencies(project, t, w);
-    checkOccupancy([path]);
-    verifyEvidence(proof, proof.path, inspect(t, w, withoutHold()), { durable: true });
-    save({ phase: "archived", blocker: "", evidence: proof });
-    save({ phase: "removing", blocker: "", evidence: proof });
+    const references = new Set(h.remote ? [] : [project.root]);
+    checkDependencies(project, t, w, undefined, references);
+    const dependencies = [...references];
+    const preview = run("preview-resolved", phase === "unknown" ? repository : undefined, dependencies);
+    repository = preview.repository;
+    if (preview.gone) return gone(phase === "unknown" ? "removal verified" : "already absent");
+    if (dryRun) return { gone: false, note: `${target} would be removed${t.status === "resolved" ? "" : " after resolve"}: ${w.path}` };
+    record("removing");
     phase = "unknown";
-    // Only already classified paths enter the per-command exclude file; Git still rejects dirty and new untracked files.
-    git(w.source, ["-c", "status.showUntrackedFiles=all", "-c", `core.excludesFile=${join(proof.path, "excludes")}`, "worktree", "remove", "--", path], "backend worktree removal failed");
-    if (!backendGone(w, manifest)) fail("backend removal could not be verified");
-    save({ phase: "removed", blocker: "", evidence: proof });
-    return { gone: true, note: `worktree removed: ${path}` };
-  } catch (e) { return retained(e.message); }
+    if (!run("remove-resolved", repository, dependencies).gone) fail("backend removal could not be verified");
+    return gone("removed");
+  } catch (e) {
+    record(phase, e.message);
+    return { gone: false, needsAttention: true, note: `${target} kept: ${w.path}: ${e.message}; thread cleanup retries` };
+  }
 }
